@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 
@@ -172,8 +172,10 @@ function readArrayLiteral(source, start) {
   const elements = []
   const pattern = /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|\x60((?:[^\x60\\]|\\.)*)\x60/g
   for (const match of body.matchAll(pattern)) elements.push(match[1] ?? match[2] ?? match[3])
-  const items = body.split(',').filter((part) => part.trim() !== '')
-  return { elements, textual: items.length === elements.length }
+  /* 元素里可能含逗号(例如「Paused · {seconds}s remaining, 12」), 按引号扫描计数才准 */
+  const quotes = (body.match(/'|\"|`/g) ?? []).length
+  /* 空数组与纯正则数组都不算字符串数组: 正则数组里一个引号都没有, 不能误判成 textual */
+  return { elements, textual: elements.length > 0 && quotes === elements.length * 2 }
 }
 
 /* 从数组体里逐字取出正则字面量的模式串, 不编译也不求值 */
@@ -281,11 +283,22 @@ function arrayLiterals() {
 const SAME_AS_BASELINE = new Set([])
 
 const problems = []
+if (!FILES.includes(BASELINE)) {
+  console.error('check-translation: 基准文件不在比对清单里: ' + BASELINE)
+  process.exit(1)
+}
+if (!FILES.includes(TEMPLATE)) {
+  console.error('check-translation: 基准模板不在比对清单里: ' + TEMPLATE)
+  process.exit(1)
+}
+for (const file of [BASELINE, TEMPLATE]) {
+  if (!existsSync(join(ROOT, file))) {
+    console.error('check-translation: 缺少文件 ' + file)
+    process.exit(1)
+  }
+}
 const baseline = parseIni(readFileSync(join(ROOT, BASELINE), 'utf8'))
 const baseKeys = new Set([...baseline.entries.keys()].filter((key) => !key.startsWith('meta.')))
-
-if (!FILES.includes(BASELINE)) problems.push('基准文件缺失: ' + BASELINE)
-if (!FILES.includes(TEMPLATE)) problems.push('基准模板缺失: ' + TEMPLATE)
 
 for (const file of FILES) {
   const parsed = parseIni(readFileSync(join(ROOT, file), 'utf8'))
@@ -474,6 +487,8 @@ const HOST_LABEL_BASELINE = {
    * 补它只是恢复宿主回看入口, 不是让装饰链在非中英界面启用。
    */
   ASK_REOPEN_LABELS: ['回答', 'Answer', '查看回答', 'View answers', '回答を表示'],
+  /* 宿主给推荐项附加的后缀词表: 插件的 RECOMMENDED_SUFFIX_PATTERN 按它剥离预选值 */
+  RECOMMENDED_SUFFIX_LABELS: ['recommended', '推荐'],
   SUBMIT_TEXTS: ['提交', 'Submit'],
 }
 
@@ -482,7 +497,8 @@ const HOST_LABEL_BASELINE = {
  * 取值逐字取自 dsh-client-ui-user-questions 的 wait.countdown 与 wait.paused:
  * 0.2.1-rc.2 与 0.2.2-rc.1 的中英文版均为
  * 「{seconds} 秒后继续工作」「已暂停 · 剩余 {seconds} 秒」
- * 「Continuing in {seconds}s」「Paused · {seconds}s remaining」, 0.2.2-rc.2 与 0.2.2-rc.3 亦为同四句, 四个版本逐字一致。
+ * 「Continuing in {seconds}s」「Paused · {seconds}s remaining」, 0.2.2-rc.2 与 0.2.2-rc.3 亦为同四句, 四个版本逐字一致;
+ * 0.3.0-rc.1 的 dsh-client-ui-user-questions/src/client/locales.ts 仍是同四句(wait.countdown / wait.paused)。
  * 宿主改一处措辞, 装饰整链会静默失效, 因此这里按源码里的正则模式逐字对账。
  */
 const HOST_PATTERN_BASELINE = {
@@ -497,7 +513,8 @@ const HOST_PATTERN_BASELINE = {
 
 /*
  * 宿主 wait.countdown / wait.paused 的原始文案, 逐字取自两个受支持版本:
- * temp/pkg-022/ex 下 0.2.2-rc.1 与 temp/ref-pkgs/extracted 下 0.2.1-rc.2 的中英文取值完全相同, 0.2.2-rc.2 与 0.2.2-rc.3 亦相同。
+ * temp/pkg-022/ex 下 0.2.2-rc.1 与 temp/ref-pkgs/extracted 下 0.2.1-rc.2 的中英文取值完全相同, 0.2.2-rc.2 与 0.2.2-rc.3 亦相同, 0.3.0-rc.1 同样相同。
+ * 与宿主真实包的逐字对账已由 scripts/check-host-copy.mjs 承担, 本表只防插件常量被误改。
  * 用它们渲染成实际界面文本, 再要求识别正则能读出秒数并正确区分暂停态:
  * 只比对正则自身是否改动不够, 宿主措辞一变这里就会先报出来。
  */
@@ -575,7 +592,16 @@ for (const match of constantsSource.matchAll(/export const ([A-Za-z0-9_]+)_ZH\b/
   }
 }
 
-const enIni = parseIni(readFileSync(join(ROOT, 'src/translation/en-US.ini'), 'utf8'))
+/* 英文侧按 meta.lang 选取, 新增语言或改名时不必改这里 */
+const enFile = FILES.find((file) => {
+  const meta = parseIni(readFileSync(join(ROOT, file), 'utf8')).entries.get('meta.lang')
+  return meta === 'en-US'
+})
+if (enFile === undefined) {
+  console.error('check-translation: 找不到 meta.lang=en-US 的翻译文件')
+  process.exit(1)
+}
+const enIni = parseIni(readFileSync(join(ROOT, enFile), 'utf8'))
 const literal = literalPairs()
 /*
  * 取不到字面量的成对常量必须报出来: 静默跳过等于整组文案脱离校验,
