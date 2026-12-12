@@ -106,6 +106,7 @@ import {
   PANEL_BUTTON_SELECTOR,
   QUESTION_CARD_KEY_PREFIX,
   QUESTION_CARD_SELECTOR,
+  RECOMMENDED_SUFFIX_PATTERN,
   SUBMIT_TEXTS,
   SYNC_PATH,
   SYNC_REQUEST_TIMEOUT_MS,
@@ -487,7 +488,7 @@ function ensureStyle(): () => void {
 
 /* 去掉宿主为推荐项附加的末尾后缀, 还原成无障碍标签里的显示文案 */
 function stripRecommendedSuffix(label: string): string {
-  return label.replace(/\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i, '').trim()
+  return label.replace(RECOMMENDED_SUFFIX_PATTERN, '').trim()
 }
 
 /*
@@ -1008,6 +1009,13 @@ export function installQuestionTimeoutAdapter(
    */
   const callActive = new Set<string>()
   /*
+   * 已经被 forgetCall 回收的调用。
+   * 不能用 callActive 反推: PTC 子调用在整个等待期间都不在投影里,
+   * 用它在场与否判断会把每一条失败回执都当成已结算丢掉,
+   * 草稿失败提示与「草稿过长」就永远不会出现。
+   */
+  const forgotten = new Set<string>()
+  /*
    * 曾经在投影里活动过的调用。
    * 投影清理只能回收"曾经出现过、现在离开"的调用: PTC 子调用在超时前根本不在投影里,
    * 把"不在 active"直接当成"已结算"会把它刚登记的截止时间、冻结态与选项交互一起抹掉。
@@ -1395,6 +1403,13 @@ export function installQuestionTimeoutAdapter(
    * 草稿快照要留下: 气泡按钮靠它展示只读悬浮卡片, 结算后就抹掉等于把入口一起删了。
    */
   const forgetCall = (callId: string): void => {
+    forgotten.add(callId)
+    /* 与其它状态表同一容量口径: 只增不减会随长会话累积 */
+    while (forgotten.size > MAX_CLIENT_CALL_STATES) {
+      const oldest = forgotten.values().next()
+      if (oldest.done) break
+      forgotten.delete(oldest.value)
+    }
     /*
      * 这里不动 panelState 的收起记录: 投影在会话重绑的瞬间可能给出空的 active,
      * 按它回收会把正在压制的记录一起删掉, 卡片随即被宿主重新发布并弹开。
@@ -2515,12 +2530,24 @@ function hideHostWaitText(root: HTMLElement): void {
     void reportDraftSnapshot(identity, answers).then((reply) => {
       if (disposed) return
       /*
+       * 回执里会重绘卡片与写 localStorage: 抛错不能变成未处理的 promise rejection,
+       * 也不能让这一轮的失败状态停在半路, 因此整段包一层, 记一条后由下一轮扫描接着处理。
+       */
+      try {
+        handleDraftReply(reply)
+      } catch (error) {
+        console.warn('[question-timeout-protection] 处理草稿上报回执时出错', error)
+      }
+    })
+    /* 回执处理拆成独立函数, 便于整体包一层异常保护 */
+    function handleDraftReply(reply: Awaited<ReturnType<typeof reportDraftSnapshot>>): void {
+      /*
        * 回执到达时这一轮可能已经离开 active 并被 forgetCall 回收:
        * 那时再写 draftSyncFailures / draftTooLarge 会留下 pruneCallStates 看不到的残留,
        * 因此失败类回执一律不再写这两个映射。
        * 成功回执仍要撤掉旧的「草稿过长」提示并重绘卡片, 既有行为不变。
        */
-      const settled = !callActive.has(callId)
+      const settled = forgotten.has(callId)
       if (reply.ok) {
         draftSyncFailures.delete(callId)
         draftSyncFailed.delete(callId)
@@ -2586,7 +2613,7 @@ function hideHostWaitText(root: HTMLElement): void {
       )
       const current = findCard(identity)
       if (current !== undefined) decorateCard(current, identity)
-    })
+    }
   }
 
   /* 评估一行 continued 投影: 按题收集草稿, 按兜底范围提交或收起卡片 */
@@ -2712,6 +2739,8 @@ function hideHostWaitText(root: HTMLElement): void {
       seenLive.add(row.callId)
       /* 仍在 active 的行才算进行中的提问, 只有它们值得上报草稿 */
       callActive.add(row.callId)
+      /* 行重新出现在投影里, 说明这一轮还在进行, 不是已回收 */
+      forgotten.delete(row.callId)
       callTouchedAt.set(row.callId, Date.now())
       if (!Array.isArray(row.questions)) continue
       /*

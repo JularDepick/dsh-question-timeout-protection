@@ -16,7 +16,7 @@
 
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { SYNC_PATH } from '../constants'
+import { SYNC_PATH, SYNC_REQUEST_TIMEOUT_MS } from '../constants'
 
 /**
  * 客户端上报的超时草稿条目。
@@ -324,6 +324,13 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
  * 仍然要求请求的 Host 与它完全一致, 因此不放宽到"任意域名"。
  */
 let allowedAuthority: string | undefined
+/*
+ * 宿主公布来源的取法: 端口绑定可能晚于路由注册, 也可能在会话中途换地址,
+ * 因此在来源缺失或不匹配时按节流重取一次, 否则非回环部署会永久 403。
+ */
+let authoritySource: (() => string | undefined) | undefined
+let authorityCheckedAt = 0
+const AUTHORITY_RETRY_MS = 5000
 
 /* 把 origin 归一成 host:port, 解析失败返回 undefined */
 function authorityOf(origin: string): string | undefined {
@@ -343,6 +350,30 @@ function authorityOf(origin: string): string | undefined {
  * 只靠 isHostOrigin 的自洽比对挡不住, 因此两个端点都在原有检查之前先过这道白名单。
  * 大小写差异由 URL 解析归一, 带 userinfo 或路径的畸形 Host 一律拒绝。
  */
+/** 请求的 Host 是否指向本机回环(不做来源比对) */
+function isLoopbackHost(host: string | undefined): boolean {
+  if (host === undefined || host === '') return false
+  try {
+    return LOOPBACK_HOSTS.has(new URL('http://' + host).hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+/** 按节流重取宿主公布来源: 端口尚未绑定或地址变化时补上 */
+function refreshAuthority(): void {
+  if (authoritySource === undefined) return
+  const now = Date.now()
+  if (now - authorityCheckedAt < AUTHORITY_RETRY_MS) return
+  authorityCheckedAt = now
+  try {
+    const origin = authoritySource()
+    if (typeof origin === 'string' && origin !== '') allowedAuthority = authorityOf(origin)
+  } catch {
+    /* 端口仍未绑定: 保持现状, 下次再试 */
+  }
+}
+
 function isTrustedHost(host: string | undefined): boolean {
   if (host === undefined || host === '') return false
   try {
@@ -351,6 +382,8 @@ function isTrustedHost(host: string | undefined): boolean {
     if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return false
     if (LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return true
     /* 非回环部署: 只认宿主自己公布的那一个来源 */
+    if (allowedAuthority !== undefined && parsed.host.toLowerCase() === allowedAuthority) return true
+    refreshAuthority()
     return allowedAuthority !== undefined && parsed.host.toLowerCase() === allowedAuthority
   } catch {
     return false
@@ -381,6 +414,18 @@ function serveToken(request: IncomingMessage, response: ServerResponse): boolean
     }
     response.setHeader('Access-Control-Allow-Origin', origin)
     response.setHeader('Vary', 'Origin')
+  } else if (!isLoopbackHost(request.headers.host)) {
+    /*
+     * 非回环绑定时, 浏览器同源请求会带 Sec-Fetch-Site, 而同网段的裸请求通常不带:
+     * 要求它必须是 same-origin, 至少挡住"同网段机器直接 GET 取令牌"这条最常见的路径。
+     * 这不是网络边界(可以伪造), 因此 README 的已知限制里同时写明这一残余风险。
+     */
+    const site = request.headers['sec-fetch-site']
+    if (site !== 'same-origin') {
+      response.writeHead(403)
+      response.end()
+      return true
+    }
   }
   /*
    * 令牌随插件加载重新生成, 一旦被浏览器或中间代理按启发式缓存,
@@ -456,7 +501,22 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
   const chunks: Buffer[] = []
   let received = 0
   let oversized = false
+  /*
+   * 整体请求超时: 只限体积挡不住"发完头就慢慢传"的连接, 那种连接会一直占着缓冲与套接字。
+   * 到期直接回 408 并结束响应, 之后到达的字节由 oversized 风格的分支丢弃。
+   */
+  let expired = false
+  const requestTimer = setTimeout(() => {
+    if (expired) return
+    expired = true
+    chunks.length = 0
+    if (response.headersSent) return
+    response.writeHead(408, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ ok: false, reason: 'timeout' }))
+  }, SYNC_REQUEST_TIMEOUT_MS * 4)
+  requestTimer.unref?.()
   request.on('data', (chunk: Buffer) => {
+    if (expired) return
     if (oversized) return
     chunks.push(chunk)
     received += chunk.length
@@ -491,7 +551,8 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
     console.warn('[question-timeout-protection] 状态上报请求被客户端中断, 本次上报已丢弃')
   })
   request.on('end', () => {
-    if (oversized) return
+    clearTimeout(requestTimer)
+    if (oversized || expired) return
     const body = Buffer.concat(chunks).toString('utf8')
     try {
       const parsed = JSON.parse(body) as {
@@ -569,7 +630,17 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
  * @returns 注销函数
  */
 export function registerQuestionSyncRoute(webServer: {
-  register: (route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => () => void
+  register: (route: {
+    kind: 'exact'
+    path: string
+    handler: (req: IncomingMessage, res: ServerResponse) => void
+    /**
+     * 0.3.0 起宿主按路由做鉴权, 缺省是 required(要求已认证的 Peer);
+     * 这条通道靠自己的页面令牌与来源校验把门, 因此显式要求匿名放行。
+     * 0.2.2 不认这个字段, 多传会被忽略。
+     */
+    auth?: 'anonymous' | 'required' | 'deny'
+  }) => () => void
   getOrigin?: () => string | undefined
 }): () => void {
   /*
@@ -587,10 +658,20 @@ export function registerQuestionSyncRoute(webServer: {
   if (detachRoutes === undefined) {
     const offs: Array<() => void> = []
     try {
-      offs.push(webServer.register({ kind: 'exact', path: SYNC_PATH, handler: handleStateRequest }))
-      offs.push(webServer.register({ kind: 'exact', path: SYNC_PATH + '-token', handler: handleStateRequest }))
+      offs.push(webServer.register({ kind: 'exact', path: SYNC_PATH, handler: handleStateRequest, auth: 'anonymous' }))
+      offs.push(webServer.register({
+        kind: 'exact',
+        path: SYNC_PATH + '-token',
+        handler: handleStateRequest,
+        auth: 'anonymous',
+      }))
       /* 只读诊断端点也要单独登记: 宿主按精确路径路由, 不登记就取不到 */
-      offs.push(webServer.register({ kind: 'exact', path: SYNC_PATH + '-state', handler: handleStateRequest }))
+      offs.push(webServer.register({
+        kind: 'exact',
+        path: SYNC_PATH + '-state',
+        handler: handleStateRequest,
+        auth: 'anonymous',
+      }))
     } catch (error) {
       /* 三条路由要么全挂上要么全撤掉, 不能留下半套路由让客户端上报到一半 */
       for (const off of offs.reverse()) {
@@ -615,12 +696,9 @@ export function registerQuestionSyncRoute(webServer: {
      * 取一次宿主公布的权威来源: 非回环绑定时页面地址不是 127.0.0.1,
      * 只按回环白名单会把整条通道挡死。端口尚未绑定时 getOrigin 可能抛错, 回落即可。
      */
-    try {
-      const origin = webServer.getOrigin?.()
-      if (typeof origin === 'string' && origin !== '') allowedAuthority = authorityOf(origin)
-    } catch {
-      /* 取不到就只认回环白名单 */
-    }
+    authoritySource = webServer.getOrigin?.bind(webServer)
+    authorityCheckedAt = 0
+    refreshAuthority()
     syncChannelReady = true
     console.info('[question-timeout-protection] 状态同步路由已挂在宿主 HTTP 服务上: ' + SYNC_PATH)
   }

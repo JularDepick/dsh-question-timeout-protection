@@ -66,10 +66,26 @@ interface PanelRecord {
   absentSince?: number
 }
 
-/** 会话状态存储的最小面(宿主 uiSession.sessionStatus) */
-interface SessionStatusLike {
+/**
+ * 会话待处理交互表的最小面。
+ * 0.3.0 是 uiSession.pendingInteractions(值是交互对象本身);
+ * 0.2.2 是 uiSession.sessionStatus(值里再取 pendingInteraction),
+ * 0.3.0 还把会话状态拆成独立服务 uiSession.sessionStatus, 三条路由都要认。
+ */
+interface PendingTableLike {
   getSnapshot?: () => unknown
   subscribe?: (listener: () => void) => () => void
+}
+
+/**
+ * 表项归一到交互对象。
+ * 0.3.0 的待处理交互表直接存交互对象, 宿主自己才认 pendingInteraction 包一层;
+ * 两个形状都可能在运行时出现, 按字段判断而不是按版本判断。
+ */
+function interactionOf(entry: unknown): unknown {
+  if (typeof entry !== 'object' || entry === null) return undefined
+  if ('pendingInteraction' in entry) return (entry as { pendingInteraction?: unknown }).pendingInteraction
+  return entry
 }
 
 /** 会话投影面 */
@@ -278,6 +294,11 @@ export function createPanelState(ctx: PanelContext): PanelState {
 
   /* 最近一次观测到的卡片, 用于判断「卡片消失」是宿主移除还是用户收起 */
   const lastSeen = new Map<string, { sessionId: string; callId: string; card: HostQuestionCard }>()
+  /*
+   * 用户点「回答」重开过的调用: 这一轮已经交给他作答, 之后即使适配器再评估到
+   * 同一行(切换会话后投影重放, 延迟评估在卡片挂载时补跑)也不能把它重新收回去。
+   */
+  const userReopened = new Set<string>()
   /* 插件自己发起的撤座时刻, 用来跳过自身动作触发的消失判定 */
   const selfDismissedAt = new Map<string, number>()
   const warned = new Set<string>()
@@ -287,17 +308,28 @@ export function createPanelState(ctx: PanelContext): PanelState {
    * 客户端模块可能早于 dsh-client-ui-session 就绪, 那时 uiSession 还不存在,
    * 取一次的结果会一直是 undefined, 整条对账链路就再也不会启动。
    */
-  const statusOf = (): SessionStatusLike | undefined => {
-    const ui = readService<{ sessionStatus?: SessionStatusLike }>(ctx, 'uiSession')
-    const candidate = ui?.sessionStatus
-    return typeof candidate?.getSnapshot === 'function' && typeof candidate.subscribe === 'function'
-      ? candidate
+  const usableTable = (candidate: unknown): PendingTableLike | undefined => {
+    const table = candidate as PendingTableLike | undefined
+    return typeof table?.getSnapshot === 'function' && typeof table.subscribe === 'function'
+      ? table
       : undefined
+  }
+  /*
+   * 三条路由按宿主版本依次尝试:
+   * - 0.3.0: uiSession.pendingInteractions, 值是交互对象本身;
+   * - 0.2.2: uiSession.sessionStatus, 值里再取 pendingInteraction;
+   * - 0.3.0 的独立服务: 服务名带点, 只能按名字从上下文取(客户端没硬注入它)。
+   */
+  const tableOf = (): PendingTableLike | undefined => {
+    const ui = readService<{ pendingInteractions?: unknown; sessionStatus?: unknown }>(ctx, 'uiSession')
+    return usableTable(ui?.pendingInteractions)
+      ?? usableTable(ui?.sessionStatus)
+      ?? usableTable(readService(ctx, 'uiSession.sessionStatus'))
   }
   const panelsOf = (): { reveal?: (sessionId: string, callId: string) => unknown } | undefined =>
     readService<{ reveal?: (sessionId: string, callId: string) => unknown }>(ctx, 'userQuestionPanels')
 
-  let status: SessionStatusLike | undefined
+  let status: PendingTableLike | undefined
   let off: (() => void) | undefined
   let watchStartedAt = 0
   let retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -314,10 +346,10 @@ export function createPanelState(ctx: PanelContext): PanelState {
       if (ensureWatch() === undefined) scheduleRetry()
     }, 2000)
   }
-  /* 拿到会话状态就订阅并立即对一次账; 服务晚到时也能接上 */
-  const ensureWatch = (): SessionStatusLike | undefined => {
+  /* 拿到待处理交互表就订阅并立即对一次账; 服务晚到时也能接上 */
+  const ensureWatch = (): PendingTableLike | undefined => {
     if (status !== undefined) return status
-    const resolved = statusOf()
+    const resolved = tableOf()
     if (resolved === undefined) {
       if (watchStartedAt === 0) watchStartedAt = now()
       else if (now() - watchStartedAt > 5000) {
@@ -373,9 +405,25 @@ export function createPanelState(ctx: PanelContext): PanelState {
     for (const [key, stamp] of selfDismissedAt) {
       if (stamp < staleMark) selfDismissedAt.delete(key)
     }
+    /* 已结算的调用不会再被自动收尾, 重开标记可以一起丢掉, 避免长会话里只增不减 */
+    for (const key of userReopened) {
+      const separator = key.indexOf('\n')
+      if (separator <= 0) {
+        userReopened.delete(key)
+        continue
+      }
+      if (rowSettled(ctx, key.slice(0, separator), key.slice(separator + 1))) userReopened.delete(key)
+    }
     const limit = now() - PANEL_RECORD_TTL_MS
     for (const [key, record] of records) {
-      if (record.at < limit) records.delete(key)
+      if (record.at >= limit) continue
+      /*
+       * 过期只在"这一轮提问已经不能作答"时回收:
+       * 投影仍把它列为 continued 说明宿主随时会把卡片重新发出来,
+       * 按年龄丢弃记录会让用户收起的卡片在长会话里自己弹开。
+       * 读不到投影时按未知处理, 留给下一次对账再判断。
+       */
+      if (rowContinued(ctx, record.sessionId, record.callId) === 'no') records.delete(key)
     }
     while (records.size > MAX_PANEL_RECORDS) {
       let oldestKey: string | undefined
@@ -401,8 +449,7 @@ export function createPanelState(ctx: PanelContext): PanelState {
       return undefined
     }
     if (!(snapshot instanceof Map)) return undefined
-    const entry = snapshot.get(sessionId) as { pendingInteraction?: unknown } | undefined
-    const interaction = entry?.pendingInteraction
+    const interaction = interactionOf((snapshot as Map<string, unknown>).get(sessionId))
     if (!isHostQuestionCard(interaction)) return undefined
     return interaction.callId === callId ? interaction : undefined
   }
@@ -464,12 +511,40 @@ export function createPanelState(ctx: PanelContext): PanelState {
     }
   }
 
+  /*
+   * 座位选举的判定必须保持"只读": 宿主规定 chain selector 是纯函数,
+   * 每次渲染都会执行(包括被 React 丢弃的那次), 在这里写记录/计数/localStorage
+   * 会让人工切换会话与渲染次数挂钩。
+   * 因此判定只读当前状态, 所有写入排进一个微任务, 由本页首个渲染之后再落地。
+   */
+  let mutationQueue: Array<() => void> = []
+  let mutationScheduled = false
+  const mutate = (apply: () => void): void => {
+    mutationQueue.push(apply)
+    if (mutationScheduled) return
+    mutationScheduled = true
+    Promise.resolve().then(() => {
+      mutationScheduled = false
+      const queue = mutationQueue
+      mutationQueue = []
+      for (const item of queue) {
+        try {
+          item()
+        } catch (error) {
+          warnOnce('mutation', '整理问答卡片收起状态时出错, 本轮跳过')
+          console.warn('[question-timeout-protection] 整理问答卡片收起状态时出错', error)
+        }
+      }
+    })
+  }
+
   const decide = (sessionId: string | undefined, interaction: unknown): SeatDecision => {
     /*
      * 座位条目每次渲染都会经过这里, 顺手把会话状态接上:
      * 安装期服务还没就绪时, 这是除重试之外最可靠的一次补挂机会。
+     * 订阅与对账本身会写状态, 因此同样排进微任务。
      */
-    ensureWatch()
+    if (status === undefined) mutate(() => { ensureWatch() })
     if (!isHostQuestionCard(interaction)) return 'decline'
     /* 只读回看卡片不参与接管: 它没有作答通道, 撤掉只会让用户失去回看入口 */
     if (interaction.review !== undefined) return 'decline'
@@ -479,39 +554,55 @@ export function createPanelState(ctx: PanelContext): PanelState {
     const record = records.get(key)
     if (record === undefined) return 'decline'
     if (now() - record.at > PANEL_RECORD_TTL_MS) {
-      releaseRecord(key)
-      return 'decline'
+      /*
+       * 仍然等待作答的提问不能按年龄放行: 记录过期只是回收垃圾的时机,
+       * 不是"用户改主意了"。只有行已不再是 continued(结算或作废)时才回收,
+       * 否则续期并继续压制, 收起的卡片不会在长会话里自己弹开。
+       */
+      if (rowContinued(ctx, owner, interaction.callId) === 'no') {
+        mutate(() => { releaseRecord(key) })
+        return 'decline'
+      }
+      mutate(() => {
+        record.at = now()
+        persist()
+      })
     }
     const objectId = objectIdOf(interaction)
     /*
      * 只有"换了一张新卡片对象"才算一次宿主重建: 同一份发布的重复选举
      * (并发渲染被丢弃后重来, 同一次渲染里被调用两次)不该消耗逃生阀。
      * 计数按窗口清零, 正常切会话的间隔是分钟级, 不会把配额耗光。
+     * 判定要立刻反映这次重建, 因此在本地算出计数值, 写入排进微任务。
      */
-    const noteRebuild = (): void => {
+    const noteRebuild = (): number => {
       const stamp = now()
-      if (stamp - record.lastSuppressAt > PANEL_SUPPRESS_WINDOW_MS) record.suppressions = 0
-      record.suppressions += 1
-      record.lastSuppressAt = stamp
-      persist()
+      const next = (stamp - record.lastSuppressAt > PANEL_SUPPRESS_WINDOW_MS ? 0 : record.suppressions) + 1
+      mutate(() => {
+        record.suppressions = next
+        record.lastSuppressAt = stamp
+        persist()
+      })
+      return next
     }
     const giveUp = (): SeatDecision => {
-      releaseRecord(key)
+      mutate(() => { releaseRecord(key) })
       warnOnce('suppress-limit:' + key, '问答卡片重建次数过多, 已交还宿主, 用户可点「回答」重新打开')
       return 'decline'
     }
-    const overLimit = (): boolean => record.suppressions > PANEL_SUPPRESS_LIMIT
+    const overLimit = (suppressions: number): boolean => suppressions > PANEL_SUPPRESS_LIMIT
     if (record.mode === 'block') {
+      let count = record.suppressions
       if (record.objectId !== objectId) {
-        record.objectId = objectId
-        noteRebuild()
+        mutate(() => { record.objectId = objectId })
+        count = noteRebuild()
       }
-      return overLimit() ? giveUp() : 'suppress'
+      return overLimit(count) ? giveUp() : 'suppress'
     }
     if (record.objectId === undefined) {
-      record.objectId = objectId
-      noteRebuild()
-      return overLimit() ? giveUp() : 'suppress'
+      mutate(() => { record.objectId = objectId })
+      const count = noteRebuild()
+      return overLimit(count) ? giveUp() : 'suppress'
     }
     if (record.objectId === objectId) {
       /*
@@ -520,12 +611,16 @@ export function createPanelState(ctx: PanelContext): PanelState {
        * 必须继续压制而不是放行, 否则一次重复选举就会把已经收起的卡片放出来。
        */
       if (record.absentSince === undefined) return 'suppress'
-      releaseRecord(key)
+      /* 用户点了「回答」: 这一轮交给他作答, 后续的自动收尾不再把它收回去 */
+      mutate(() => {
+        userReopened.add(key)
+        releaseRecord(key)
+      })
       return 'decline'
     }
-    record.objectId = objectId
-    noteRebuild()
-    return overLimit() ? giveUp() : 'suppress'
+    mutate(() => { record.objectId = objectId })
+    const count = noteRebuild()
+    return overLimit(count) ? giveUp() : 'suppress'
   }
 
   const handleDisappeared = (seen: { sessionId: string; callId: string; card: HostQuestionCard }): void => {
@@ -578,8 +673,8 @@ export function createPanelState(ctx: PanelContext): PanelState {
       }
       if (!(snapshot instanceof Map)) return
       const present = new Set<string>()
-      for (const [sessionId, entry] of snapshot as Map<string, { pendingInteraction?: unknown }>) {
-        const interaction = entry?.pendingInteraction
+      for (const [sessionId, entry] of snapshot as Map<string, unknown>) {
+        const interaction = interactionOf(entry)
         if (!isHostQuestionCard(interaction)) continue
         const key = recordKey(sessionId, interaction.callId)
         present.add(key)
@@ -649,6 +744,8 @@ export function createPanelState(ctx: PanelContext): PanelState {
     decide,
     collapse(sessionId, callId, mode) {
       const key = recordKey(sessionId, callId)
+      /* 用户已经点开这一轮作答, 自动收尾不能把卡片再收回去 */
+      if (userReopened.has(key)) return
       const existing = records.get(key)
       const record: PanelRecord = existing ?? {
         sessionId,

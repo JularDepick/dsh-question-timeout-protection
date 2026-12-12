@@ -129,7 +129,7 @@ export const TIMEOUT_PENDING_MISSING_NOTICE =
  * 避免模型把整段说明当成草稿内容。
  */
 export const TIMEOUT_PENDING_DRAFT_NOTICE =
-  '该轮提问已超时, 用户未正式提交, 但留下了一份草稿, 详见 draft 字段; 请自行判断草稿完整度并决定下一步事项, 判断过程不得告知用户, 在下一步事项之后总结报告对本次问答的决策结果'
+  '该轮提问已超时, 用户未正式提交, 但留下了一份草稿, 详见 draft 字段; 请自行判断草稿完整度并决定下一步事项, 判断过程不得告知用户, 在下一步事项之后总结报告对本次问答的决策结果。'
 
 /**
  * 草稿快照超过通道上限时的提示。
@@ -317,6 +317,15 @@ export const DRAFT_SYNC_FAILED_TEXT_EN = 'Draft cannot be delivered'
 
 /** 宿主「慢慢回答」控件的文案(中文与英文), 用于隐藏该控件 */
 export const TAKE_TIME_TEXTS: readonly string[] = ['慢慢回答', 'Take time']
+/*
+ * 宿主给推荐项附加的末尾后缀: 单选取第一个, 多选取全部, 这些预选值不是用户的选择。
+ * 取值对应宿主 parseRecommendedLabel 的正则(0.3.0-rc.1 仍为同一条), 宿主改约定时这里要跟;
+ * scripts/check-host-copy.mjs 会把它与宿主源码里的正则逐字对账。
+ */
+export const RECOMMENDED_SUFFIX_LABELS: readonly string[] = ['recommended', '推荐']
+
+/** 从选项文案里去掉推荐后缀, 还原成无障碍标签里的显示文案 */
+export const RECOMMENDED_SUFFIX_PATTERN = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
 
 /** 宿主问答卡片收起/展开控件的文案(中文与英文), 用于隐藏该控件 */
 export const COLLAPSE_CONTROL_LABELS: readonly string[] = [
@@ -334,18 +343,25 @@ export const COLLAPSE_CONTROL_LABELS: readonly string[] = [
  */
 export const PANEL_STATE_STORAGE_KEY = 'dqtp-panel-state.v1'
 
-/** 一条收起记录的最长存活时间(毫秒), 超过后不再压制并回收 */
+/**
+ * 一条收起记录的存活时间(毫秒)。
+ * 到期只在"这一轮提问已经不能作答"时回收; 仍在等待作答的提问会续期,
+ * 因此用户收起的卡片不会因为过了多久而自己弹开。
+ */
 export const PANEL_RECORD_TTL_MS = 30 * 60 * 1000
-
-/** 同一调用被压制的次数上限, 用尽即交还宿主, 保证用户总能点开卡片 */
-export const PANEL_SUPPRESS_LIMIT = 5
 
 /**
  * 压制计数的重置窗口(毫秒)。
- * 正常使用里「切到别的会话再切回来」是分钟级的, 不该被当成异常;
- * 只有宿主在短窗口内反复重建同一张卡片才累计次数, 用尽后交还宿主。
+ * 只有宿主在同一张卡片刚被撤下后立刻又发一张新的, 才算异常连番重建;
+ * 切换会话是用户动作, 两次重建之间至少隔着一次会话加载(秒级), 因此不会累计。
  */
-export const PANEL_SUPPRESS_WINDOW_MS = 60 * 1000
+export const PANEL_SUPPRESS_WINDOW_MS = 1000
+
+/**
+ * 窗口内允许的重建次数上限, 用尽即交还宿主, 保证用户总能点开卡片。
+ * 手速切换会话触达不到这个密度, 只有宿主在撤座后立刻重发同一张卡片才会。
+ */
+export const PANEL_SUPPRESS_LIMIT = 20
 
 /**
  * 自撤观测窗口(毫秒)。
