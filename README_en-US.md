@@ -2,7 +2,7 @@
 
 # dsh-question-timeout-protection
 
-[![Version](https://img.shields.io/badge/Version-0.3.0-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases)
+[![Version](https://img.shields.io/badge/Version-0.3.1-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases)
 [![Copyright](https://img.shields.io/badge/Copyright-JularDepick-0066AA)](./COPYRIGHT)
 [![License](https://img.shields.io/badge/License-Apache--2.0-yellow)](./LICENSE)
 
@@ -37,7 +37,7 @@ This plugin adds three things: you can see how much time is left, you can pause 
 
 ### Requirements
 
-- dsh within `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0`; installation and startup refuse anything outside it
+- dsh within `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0`; installation and startup refuse anything outside it
 - Node.js >= 20
 
 ### Option A: install from npm
@@ -48,7 +48,7 @@ dsh installs plugins from npm natively:
 dsh plugin --profile <profile> add dsh-question-timeout-protection
 ```
 
-Installing by package name takes whatever the npm latest tag points at. 0.3.0 is not on npm until it is published, so use Options B to D (source or tarball) until then; after publication the latest tag will point at it, and if latest still points at an older version pin it with `dsh plugin --profile <profile> add dsh-question-timeout-protection@0.3.0`. Versions 0.1.2 and earlier declare a dsh ceiling no higher than `0.2.2-rc.2`, so installation and startup reject them on dsh `0.2.2-rc.3` and later; pin such an older version with `dsh plugin --profile <profile> add dsh-question-timeout-protection@<version>`. Versions from 0.1.3 on support up to `<0.2.3-rc.1`; from 0.2.0 on they use the same two-segment form, covering `0.2.1-rc.1` up to `<0.2.3-rc.1` (including `0.2.2-rc.x` and the `0.2.2` release). Version 0.3.0 narrows the target to the 0.2.2 and 0.3.0 lines: it declares dsh `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0` and no longer accepts dsh 0.2.1 or earlier; earlier plugin releases support only their own host lines and are rejected on dsh 0.3.0; use them with their matching host and pin them as `@<version>`, or install from source or a tarball through Options B to D.
+Installing by package name takes whatever the npm latest tag points at. If latest does not point at 0.3.1 yet (publication delay or still on an older version), pin it with `dsh plugin --profile <profile> add dsh-question-timeout-protection@0.3.1` or use Options B to D (source or tarball). Versions 0.1.2 and earlier declare a dsh ceiling no higher than `0.2.2-rc.2`, so installation and startup reject them on dsh `0.2.2-rc.3` and later; pin such an older version with `dsh plugin --profile <profile> add dsh-question-timeout-protection@<version>`. Versions from 0.1.3 on support up to `<0.2.3-rc.1`; from 0.2.0 on they use the same two-segment form, covering `0.2.1-rc.1` up to `<0.2.3-rc.1` (including `0.2.2-rc.x` and the `0.2.2` release). Version 0.3.0 narrows the target to the 0.2.2 and 0.3.0 lines, and version 0.3.1 moves the ceiling to `<0.3.1-rc.0`: it declares dsh `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` and no longer accepts dsh 0.2.1 or earlier; earlier plugin releases support only their own host lines and are rejected on dsh 0.3.0; use them with their matching host and pin them as `@<version>`, or install from source or a tarball through Options B to D.
 
 ### Option B: build from source
 
@@ -62,7 +62,7 @@ dsh plugin --profile <profile> add ./release/<tarball>
 dsh plugin --profile <profile> add <absolute path>
 ```
 
-`pnpm pack` builds first, then moves the tarball into `release/` at the repository root under a name like `dsh-question-timeout-protection-0.3.0.tgz`. Where a sandbox blocks lifecycle scripts, use `pnpm run pack:release` for the same artifact. A path passed to `add` is resolved against your current directory only when it starts with `./` or `../`; otherwise it is treated as a package name and looked up in the registry.
+`pnpm pack` builds first, then moves the tarball into `release/` at the repository root under a name like `dsh-question-timeout-protection-0.3.1.tgz`. Where a sandbox blocks lifecycle scripts, use `pnpm run pack:release` for the same artifact. A path passed to `add` is resolved against your current directory only when it starts with `./` or `../`; otherwise it is treated as a package name and looked up in the registry.
 
 ### Option C: install from the GitHub source
 
@@ -175,12 +175,12 @@ The last two are not exposed in the UI; write them into this plugin's row under 
 
 | Item | Version |
 |:---:|:---:|
-| dsh | `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0` |
+| dsh | `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` |
 | Node.js | >= 20 |
 
-The Node.js requirement of the host dsh itself follows the release notes of the matching version. Verified on `0.2.2-rc.5` and `0.3.0-rc.1`; other versions inside the range were not verified one by one, so confirm the countdown and Wait indefinitely work in your deployment before upgrading.
+The Node.js requirement of the host dsh itself follows the release notes of the matching version. Verified with real UI interaction on `0.2.2-rc.5` and `0.3.0-rc.1`, and on `0.3.0-rc.2` for loading, question takeover and the state channel (token, draft reporting, call-id validation); the remaining versions in range are not verified one by one, so confirm the countdown and "Wait indefinitely" work in your own deployment before upgrading. The ceiling `<0.3.1-rc.0` also excludes the 0.3.1 final release: once dsh 0.3.1 ships, this version is rejected at install and profile start, so update the plugin to a release that admits it.
 
-The range is split in two to satisfy both checks. The host evaluates it with `includePrerelease`, where the single `>=0.2.2-rc.0 <0.3.1-0` suffices, but npm and pnpm verify peer dependencies with strict semver: a prerelease version passes only when the range carries a prerelease comparator of the same `major.minor.patch` tuple. The single range names only 0.2.2 and 0.3.1, so 0.3.0-rc.x is rejected on the peer side. Naming the 0.3.0 prerelease in a second segment makes both checks accept the same set, and the union is still equivalent to `>=0.2.2-rc.0 <0.3.1-0`. The upper bound is written as `<0.3.1-0` rather than `<0.3.1` so the `includePrerelease` check also rejects 0.3.1 prereleases.
+The range is split in two to satisfy both checks. The host evaluates it with `includePrerelease`, where the single `>=0.2.2-rc.0 <0.3.1-rc.0` suffices, but npm and pnpm verify peer dependencies with strict semver: a prerelease version passes only when the range carries a prerelease comparator of the same `major.minor.patch` tuple. The single range names only the 0.2.2 and 0.3.1-rc.0 prereleases, so 0.3.0-rc.x is rejected on the peer side. Naming the 0.3.0 prerelease in a second segment makes both checks accept the same set, and the union is still equivalent to `>=0.2.2-rc.0 <0.3.1-rc.0`. The upper bound is written as `<0.3.1-rc.0` rather than `<0.3.1` so the `includePrerelease` check also rejects 0.3.1-rc.0 and later prereleases.
 
 ## FAQ
 

@@ -2,7 +2,7 @@
 
 # dsh-question-timeout-protection
 
-[![Version](https://img.shields.io/badge/Version-0.3.0-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases)
+[![Version](https://img.shields.io/badge/Version-0.3.1-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases)
 [![Copyright](https://img.shields.io/badge/Copyright-JularDepick-0066AA)](./COPYRIGHT)
 [![License](https://img.shields.io/badge/License-Apache--2.0-yellow)](./LICENSE)
 
@@ -37,7 +37,7 @@ dsh 默认的提问是阻塞式的: 模型问完就一直等, 你离开一会儿
 
 ### 前置条件
 
-- dsh 版本落在 `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0` 之内, 不满足会被安装与启动阶段拒绝
+- dsh 版本落在 `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` 之内, 不满足会被安装与启动阶段拒绝
 - Node.js >= 20
 
 ### 方式一: 从 npm 安装
@@ -48,7 +48,7 @@ dsh 原生支持从 npm 安装插件:
 dsh plugin --profile <profile> add dsh-question-timeout-protection
 ```
 
-按包名安装取 npm 上 latest 标签指向的版本. 0.3.0 尚未发布时 npm 上没有这个版本, 请按下面的方式二至方式四从源码或 tarball 安装; 发布后 latest 会指向它, 若 latest 仍指向旧版再用 `dsh plugin --profile <profile> add dsh-question-timeout-protection@0.3.0` 固定. 0.1.2 及更早版本声明的 dsh 上限不高于 `0.2.2-rc.2`, 在 dsh `0.2.2-rc.3` 起的宿主上会被安装与启动阶段拒绝, 需要这类旧版本时用 `dsh plugin --profile <profile> add dsh-question-timeout-protection@<版本>` 固定. 0.1.3 起支持到 `<0.2.3-rc.1`; 0.2.0 起改用同样的两段式写法, 覆盖 `0.2.1-rc.1` 至 `<0.2.3-rc.1`(含 `0.2.2-rc.x` 与 `0.2.2` 正式版). 0.3.0 起把目标收敛为 0.2.2 与 0.3.0 两条线: 声明 dsh `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0`, 不再接受 0.2.1 及更早的宿主; 0.2.2 及更早的发布只支持对应的旧宿主, 在 0.3.0 宿主上会被拒绝; 需要它们时请搭配旧宿主并按 `@版本号` 固定, 或按下面的方式二至方式四从源码或 tarball 安装.
+按包名安装取 npm 上 latest 标签指向的版本. 若 latest 尚未指向 0.3.1(发布延迟或仍指向旧版), 用 `dsh plugin --profile <profile> add dsh-question-timeout-protection@0.3.1` 固定, 或改用下面的方式二至方式四从源码或 tarball 安装. 0.1.2 及更早版本声明的 dsh 上限不高于 `0.2.2-rc.2`, 在 dsh `0.2.2-rc.3` 起的宿主上会被安装与启动阶段拒绝, 需要这类旧版本时用 `dsh plugin --profile <profile> add dsh-question-timeout-protection@<版本>` 固定. 0.1.3 起支持到 `<0.2.3-rc.1`; 0.2.0 起改用同样的两段式写法, 覆盖 `0.2.1-rc.1` 至 `<0.2.3-rc.1`(含 `0.2.2-rc.x` 与 `0.2.2` 正式版). 0.3.0 起把目标收敛为 0.2.2 与 0.3.0 两条线, 0.3.1 起把上限改为 `<0.3.1-rc.0`: 声明 dsh `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0`, 不再接受 0.2.1 及更早的宿主; 0.2.2 及更早的发布只支持对应的旧宿主, 在 0.3.0 宿主上会被拒绝; 需要它们时请搭配旧宿主并按 `@版本号` 固定, 或按下面的方式二至方式四从源码或 tarball 安装.
 
 ### 方式二: 从源码构建后安装
 
@@ -62,7 +62,7 @@ dsh plugin --profile <profile> add ./release/<tarball>
 dsh plugin --profile <profile> add <绝对路径>
 ```
 
-`pnpm pack` 会先构建, 完成后把 tarball 移入仓库根目录的 `release/`, 文件名形如 `dsh-question-timeout-protection-0.3.0.tgz`. 沙箱内生命周期脚本被拦截时改用 `pnpm run pack:release`, 产物相同. `add` 的路径要以 `./` 或 `../` 开头才会按你执行命令的目录解析, 不带前缀会被当成包名去查注册表.
+`pnpm pack` 会先构建, 完成后把 tarball 移入仓库根目录的 `release/`, 文件名形如 `dsh-question-timeout-protection-0.3.1.tgz`. 沙箱内生命周期脚本被拦截时改用 `pnpm run pack:release`, 产物相同. `add` 的路径要以 `./` 或 `../` 开头才会按你执行命令的目录解析, 不带前缀会被当成包名去查注册表.
 
 ### 方式三: 直接从 GitHub 源码安装
 
@@ -175,12 +175,12 @@ dsh plugin --profile <profile> add <绝对路径>
 
 | 项目 | 版本 |
 |:---:|:---:|
-| dsh | `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-0` |
+| dsh | `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` |
 | Node.js | >= 20 |
 
-宿主 dsh 自身的 Node.js 要求以对应版本的发行说明为准. 已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` 上实机验证; 范围内的其余版本未逐一验证, 升级前建议先在自己的部署里确认倒计时与「无限等待」可用.
+宿主 dsh 自身的 Node.js 要求以对应版本的发行说明为准. 已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` 上实机验证界面交互, 并在 `0.3.0-rc.2` 上验证装载, 提问接管与状态通道(令牌, 草稿上报, 调用标识校验); 范围内的其余版本未逐一验证, 升级前建议先在自己的部署里确认倒计时与「无限等待」可用. 上限取 `<0.3.1-rc.0` 也挡住 `0.3.1` 的正式版: dsh 0.3.1 发布后本版会被安装与启动阶段拒绝, 届时需要更新插件到放行该版本的新版.
 
-范围写成两段是为了同时满足两种口径. 宿主自己按 `includePrerelease` 判定, 单段 `>=0.2.2-rc.0 <0.3.1-0` 就够; 而 npm 与 pnpm 校验 peer 依赖时用严格 semver, 带预发布标签的版本只有在区间里出现同一个 `主.次.修订` 三元组的预发布比较器时才放行, 单段范围只点名了 0.2.2 与 0.3.1, 于是 0.3.0-rc.x 会被 peer 侧拒绝. 分成两段并在第二段点名 0.3.0 的预发布后, 两种口径接受的集合一致, 两段并集仍等价于 `>=0.2.2-rc.0 <0.3.1-0`. 上限写成 `<0.3.1-0` 而不是 `<0.3.1`, 是为了让 `includePrerelease` 口径也挡住 0.3.1 的预发布.
+范围写成两段是为了同时满足两种口径. 宿主自己按 `includePrerelease` 判定, 单段 `>=0.2.2-rc.0 <0.3.1-rc.0` 就够; 而 npm 与 pnpm 校验 peer 依赖时用严格 semver, 带预发布标签的版本只有在区间里出现同一个 `主.次.修订` 三元组的预发布比较器时才放行, 单段范围只点名了 0.2.2 与 0.3.1-rc.0 的预发布, 于是 0.3.0-rc.x 会被 peer 侧拒绝. 分成两段并在第二段点名 0.3.0 的预发布后, 两种口径接受的集合一致, 两段并集仍等价于 `>=0.2.2-rc.0 <0.3.1-rc.0`. 上限写成 `<0.3.1-rc.0` 而不是 `<0.3.1`, 是为了让 `includePrerelease` 口径也挡住 0.3.1-rc.0 及其后的预发布.
 
 ## 常见问题
 

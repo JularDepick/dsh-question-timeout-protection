@@ -319,7 +319,7 @@ export const DRAFT_SYNC_FAILED_TEXT_EN = 'Draft cannot be delivered'
 export const TAKE_TIME_TEXTS: readonly string[] = ['慢慢回答', 'Take time']
 /*
  * 宿主给推荐项附加的末尾后缀: 单选取第一个, 多选取全部, 这些预选值不是用户的选择。
- * 取值对应宿主 parseRecommendedLabel 的正则(0.3.0-rc.1 仍为同一条), 宿主改约定时这里要跟;
+ * 取值对应宿主 parseRecommendedLabel 的正则(0.3.0-rc.1 与 0.3.0-rc.2 仍为同一条), 宿主改约定时这里要跟;
  * scripts/check-host-copy.mjs 会把它与宿主源码里的正则逐字对账。
  */
 export const RECOMMENDED_SUFFIX_LABELS: readonly string[] = ['recommended', '推荐']
