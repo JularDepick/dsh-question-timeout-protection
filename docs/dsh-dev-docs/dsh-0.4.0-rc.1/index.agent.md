@@ -1,15 +1,15 @@
-# Agent 阅读指南 —— dsh 插件开发文档(v0.2.1-rc.1 起, 已核对到 v0.2.2-rc.3)
+# Agent 阅读指南 —— dsh 插件开发文档(v0.4.0-rc.1)
 
 本文档是给 Agent(自动编程代理)看的使用索引:说明这份文档集装了什么、各篇回答什么问题、在涉及 dsh 插件开发的常见任务中该查哪篇。用户一般不读本文档。
 
 ## 这份文档集是什么
 
-本目录 `docs/dsh-dev-docs/dsh-0.2.1-rc.1/` 收录了 DeepSeek-Harness 官方仓库 `docs/user/develop/` 在版本 0.2.1-rc.1(对应官方仓库标签 `dsh-v0.2.1-rc.1`)的中文版插件开发文档(共 10 篇 + 本索引与增量说明;英文原版见各 `.md`,中文见 `.zh.md`;30 个上游文件已与该标签逐字节核对一致),并作为 `0.2.1-rc.1` 至 `<0.2.3-rc.1` 的区间收录: 已按同一路径核对标签 `dsh-v0.2.2-rc.1`(30 个文件里 24 个字节一致,6 个有变化,差异记录在 [`CHANGES-0.2.2-rc.1.md`](CHANGES-0.2.2-rc.1.md))、标签 `dsh-v0.2.2-rc.2`(只有 `practice/llm-adapter.*` 变化,见 [`CHANGES-0.2.2-rc.2.md`](CHANGES-0.2.2-rc.2.md))与标签 `dsh-v0.2.2-rc.3`(与本目录正文逐字节一致,见 [`CHANGES-0.2.2-rc.3.md`](CHANGES-0.2.2-rc.3.md))。它只覆盖 `docs/user/develop/` 路径;原文档中指向仓其他位置的链接(根 `README.zh.md`、`cookbook/`、`subsystems/`、`apps/cli/`、`packages/`、`capability-seams.md` 等)未随本目录下载,需要时回[官方仓库](https://github.com/deepseek-ai/deepseek-harness)查看。各篇同目录的 `.i18n.yaml` 是上游的双语一致性记录(按标题分节记录中英哈希),原样收录,与本项目自身的翻译机制无关。
+本目录 `docs/dsh-dev-docs/dsh-0.4.0-rc.1/` 收录了 DeepSeek-Harness 官方仓库 `docs/user/develop/` 在版本 0.4.0-rc.1(对应官方仓库标签 `dsh-v0.4.0-rc.1`)的中文版插件开发文档(共 10 篇 + 本索引;英文原版见各 `.md`,中文见 `.zh.md`;30 个上游文件已与该标签逐字节核对一致)。它只覆盖 `docs/user/develop/` 路径;原文档中指向仓其他位置的链接(根 `README.zh.md`、`cookbook/`、`subsystems/`、`apps/cli/`、`packages/`、`capability-seams.md` 等)未随本目录下载,需要时回[官方仓库](https://github.com/deepseek-ai/deepseek-harness)查看。各篇同目录的 `.i18n.yaml` 是上游的双语一致性记录(按标题分节记录中英哈希),原样收录,与本项目自身的翻译机制无关。与 `docs/dsh-dev-docs/dsh-0.3.0-rc.1/` 快照相比仅 `framework/events` 一篇正文更新:其「Cordis 事件与会话记录」一节的示例事件名由 `agent/request-error` 改为 `agent/request-finish`;对应 `.i18n.yaml` 哈希记录随之更新,其余上游文件逐字节一致。
 
 ## 速查:什么任务查哪篇
 
 | 任务 | 查这篇 |
-|:---:|:---:|
+|:---:|:---|
 | 我要写一个最简单的插件并在 Web UI 里跑起来 | [基础入门](basic/index.zh.md) |
 | 我要给插件加一个 Agent 能调用的工具 | [开发一个工具](basic/tool.zh.md) |
 | 插件要有用户可改的配置项 | [插件配置](basic/config.zh.md) |
@@ -39,9 +39,9 @@
 
 ### 实战(practice)
 
-- **三层能力**:Service Definition(契约 + Request/Result 类型)/ Service Provider(实现)/ Consumer(暴露为工具)。Provider 和 Consumer 只依赖 Definition、互不依赖。不要预防性拆分;显式优于隐式(用显式的 `resolve(request): Spec` 步骤处理默认值,不在 `run()` 中隐藏 `?? default`)。
-- **LLM 适配器**:继承 `LlmAdapter` 覆写 `stream()`(异步生成 `StreamChunk`),`ctx.llm.registerAdapter(['provider'], adapter)`。StreamChunk 协议:`block-start`/`text-delta`(或 `tool-call-delta`)/`block-end` 成对出现,`finish` 必须是最后一个分片、`usage` 在 `finish` 前,`index` 从 0 递增;工具调用 ID 用 `brandString<ToolCallId>('...')`(`ToolCallId` 来自 `@deepseek-ai/dsh-llm`,`brandString` 来自 `@deepseek-ai/dsh-brand`)。错误抛带稳定 code 的 `LlmError`;合并 `attributionHeaders()` 并传递 `options.signal`;可覆写 `resolveModel()`、`listModels()`。官方 DeepSeek 参考适配器使用 Messages API。
-- **按提示词配置持久化插件**:标准模式和创造模式提供 Plugin Manager, 创造模式另提供只读运行时检查(0.2.2-rc.1 起);插件配置属于当前 profile,影响其会话并**在进程重启后保留**。示例流程:准备暴露 `ping` 的 Streamable HTTP MCP 服务器,用提示词让 agent 编写**纯配置组合包**(patch 中插入 `@deepseek-ai/dsh-mcp-client`),经 `plugin_manager install_bundle` 安装;启用 HMR 时工具会出现在同一个运行中的会话里。校验要同时看管理结果(`application: applied`)与成功的 `mcp__demo__ping` 调用;返回 `restart-required` 的已保存条目尚未激活,失败条目需修复配置。改配置前先读组合包 patch;用 Plugin Manager 停用条目或移除组合包。可接受的配置与连接失败行为见官方 MCP client 参考。
+- **能力的三种角色**:Service Definition(契约 + Request/Result 类型)/ Service Provider(实现)/ Consumer(暴露为工具)。Provider 和 Consumer 只依赖 Definition、互不依赖。不要预防性拆分;显式优于隐式(用显式的 `resolve(request): Spec` 步骤处理默认值,不在 `run()` 中隐藏 `?? default`)。
+- **LLM 适配器**:继承 `LlmAdapter` 覆写 `stream()`(异步生成 `StreamChunk`),`ctx.llm.registerAdapter(['provider'], adapter)`。StreamChunk 协议:`block-start`/`text-delta`(或 `tool-call-delta`)/`block-end` 成对出现,`finish` 必须是最后一个分片、`usage` 在 `finish` 前,`index` 从 0 递增;工具调用 ID 用 `brandString<ToolCallId>('...')`(`ToolCallId` 来自 `@deepseek-ai/dsh-llm`,`brandString` 来自 `@deepseek-ai/dsh-brand`)。错误抛带稳定 code 的 `LlmError`(`new LlmError` 只接受 `LLM_FAILURE_CODES` 内置 code,自定义 code 用 `LlmError.fromFailure`);合并 `attributionHeaders()` 并传递 `options.signal`;可覆写 `resolveModel()`、`listModels()`。官方 DeepSeek 参考适配器使用 Messages API。agent loop 不从配置启动 Agent,应用插件经 `ctx.agents.create({ sessionId, agentOptions })` 创建。
+- **按提示词配置持久化插件**:标准模式、PTC 模式和创造模式提供 Plugin Manager,标准模式和创造模式还提供只读运行时检查;插件配置属于当前 profile,影响其会话并**在进程重启后保留**。示例流程:准备暴露 `ping` 的 Streamable HTTP MCP 服务器,用提示词让 agent 编写**纯配置组合包**(patch 中插入 `@deepseek-ai/dsh-mcp-client`),经 `plugin_manager install_bundle` 安装;启用 HMR 时工具会出现在同一个运行中的会话里。校验要同时看管理结果(`application: applied`)与成功的 `mcp__demo__ping` 调用;返回 `restart-required` 的已保存条目尚未激活,失败条目需修复配置。改配置前先读组合包 patch;用 Plugin Manager 停用条目或移除组合包。可接受的配置与连接失败行为见官方 MCP client 参考。
 
 ## 给你的操作提示
 
@@ -49,3 +49,4 @@
 - 涉及生命周期/依赖/通信时,回查**框架**篇确认机制,避免手写 `removeListener` 之类(框架自动清理)。
 - 文档内代码片段大量标了 `ignore-check`,直接用不一定通过类型检查,需结合你所在 repo 的类型环境适配。
 - 本目录是静态快照:判断"最新行为"时,如与官方仓库当前 master 有出入,以仓库现状为准。
+- 若任务目标是补全本项目的 README《技术文档》,索引页见 `index.zh.md`;本项目开发进程受 `AGENTS.md` 约束。

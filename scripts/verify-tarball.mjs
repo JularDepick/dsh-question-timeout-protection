@@ -109,7 +109,7 @@ if (packedRaw === undefined) {
    * 只比"包与工作区相等"拦不住"两边一起写错": 范围声明是本项目与宿主之间唯一的
    * 版本契约, 因此再钉一份被人工确认过的规范值, 改动它必须同时改这里。
    */
-  const EXPECTED_DSH_RANGE = '>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0'
+  const EXPECTED_DSH_RANGE = '>=0.4.0-rc.1 <0.4.1-0 || >=0.3.0-rc.1 <0.4.0-0'
   if (pkg.engines?.dsh !== EXPECTED_DSH_RANGE) {
     problems.push('工作区 engines.dsh 与规范值不一致: ' + String(pkg.engines?.dsh))
   }
@@ -133,8 +133,9 @@ if (packedRaw === undefined) {
       problems.push(name + ' 没有写出当前支持范围 ' + EXPECTED_DSH_RANGE)
     }
     /* 旧范围残留会让读者按过时区间理解, 直接点名禁止 */
-    if (text.includes('0.2.1-rc.1 <0.2.2-rc.0')) {
-      problems.push(name + ' 仍残留旧支持范围 0.2.1-rc.1 <0.2.2-rc.0')
+    const DEPRECATED_RANGE_FRAGMENTS = ['>=0.2.2-rc.0', '<0.3.1-rc.0', '0.2.1-rc.1 <0.2.2-rc.0']
+    for (const fragment of DEPRECATED_RANGE_FRAGMENTS) {
+      if (text.includes(fragment)) problems.push(name + ' 仍残留旧支持范围 ' + fragment)
     }
     if (!text.includes('Version-' + pkg.version + '-green')) {
       problems.push(name + ' 的版本徽章不是 ' + pkg.version)

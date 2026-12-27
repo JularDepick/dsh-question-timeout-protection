@@ -108,6 +108,7 @@ const askLabels = readStringArray(constants, 'ASK_REOPEN_LABELS')
 const submitTexts = readStringArray(constants, 'SUBMIT_TEXTS')
 const modelSelector = readStringConst(constants, 'MODEL_SELECTOR_BUTTON')
 const countdownPatterns = readRegExpArray(constants, 'COUNTDOWN_PATTERNS')
+const autoRejectPatterns = readRegExpArray(constants, 'HOST_AUTO_REJECT_PATTERNS')
 const recommendedPattern = readRegExpConst(constants, 'RECOMMENDED_SUFFIX_PATTERN')
 const pausedPatterns = readRegExpArray(constants, 'PAUSED_TEXT_PATTERNS')
 
@@ -118,6 +119,7 @@ for (const [name, value] of Object.entries({
   ASK_REOPEN_LABELS: askLabels,
   SUBMIT_TEXTS: submitTexts,
   COUNTDOWN_PATTERNS: countdownPatterns,
+  HOST_AUTO_REJECT_PATTERNS: autoRejectPatterns,
   PAUSED_TEXT_PATTERNS: pausedPatterns,
 })) {
   if (value === undefined) problems.push('src/constants.ts 里读不到 ' + name)
@@ -129,7 +131,8 @@ const expectEqual = (label, actual, expected) => {
 }
 
 if (takeTime !== undefined && held !== undefined && askLabels !== undefined && submitTexts !== undefined
-  && waitPatterns !== undefined && countdownPatterns !== undefined && pausedPatterns !== undefined) {
+  && waitPatterns !== undefined && countdownPatterns !== undefined && pausedPatterns !== undefined
+  && autoRejectPatterns !== undefined) {
   for (const [index, lang] of [['0', 'zh'], ['1', 'en']]) {
     const question = readHostCopy('@deepseek-ai/dsh-client-ui-user-questions', 'src/client/locales.ts', lang, 'user-questions ' + lang)
     const conversation = readHostCopy('@deepseek-ai/dsh-client-ui-conversation', 'src/client/locales.ts', lang, 'conversation ' + lang)
@@ -162,6 +165,19 @@ if (takeTime !== undefined && held !== undefined && askLabels !== undefined && s
         const mark = pausedPatterns[Number(index)]
         if (!(new RegExp(mark).test(rendered))) {
           problems.push('暂停态特征读不出 ' + lang + ' 的宿主文案 ' + JSON.stringify(paused))
+        }
+      }
+      const rejectCountdown = question.get('wait.rejectCountdown')
+      if (rejectCountdown === undefined || !rejectCountdown.includes('{seconds}')) {
+        problems.push('wait.rejectCountdown (' + lang + ') 缺少 {seconds} 占位符: ' + JSON.stringify(rejectCountdown))
+      } else {
+        const rendered = rejectCountdown.replace('{seconds}', '12')
+        const rejectRule = autoRejectPatterns[Number(index)]
+        if (rejectRule === undefined || !(new RegExp(rejectRule).test(rendered))) {
+          problems.push('HOST_AUTO_REJECT_PATTERNS 读不出 ' + lang + ' 的宿主自动拒绝文案 ' + JSON.stringify(rejectCountdown))
+        }
+        if (countdownPatterns.some((rule) => new RegExp(rule).test(rendered))) {
+          problems.push('COUNTDOWN_PATTERNS 把 ' + lang + ' 的宿主自动拒绝文案误识别为前台倒计时: ' + JSON.stringify(rejectCountdown))
         }
       }
     }

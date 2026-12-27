@@ -217,13 +217,26 @@ export const HOST_WAIT_PATTERNS: readonly string[] = [
 /**
  * 宿主倒计时文案的解析规则: 运行态与暂停态并列, 中文与英文并列。
  * 宿主在用户交互(选中选项等)后会切到暂停态文案, 两套都要能读出剩余秒数。
+ * 0.4.0-rc.1 起宿主为带 timeoutMs 的阻塞请求新增自动拒绝倒计时, 中文文案形如
+ * 「12 秒后超时拒绝」, 与前台等待的「12 秒后超时」前缀相同; 这里用负向前瞻排除,
+ * 不能让宿主自动拒绝的剩余秒数被当成插件自己的截止时间。
  */
 export const COUNTDOWN_PATTERNS: readonly RegExp[] = [
-  /(\d+)\s*秒后(?:继续工作|超时|继续)/,
+  /(\d+)\s*秒后(?:继续工作|超时(?!拒绝)|继续)/,
   /剩余\s*(\d+)\s*秒/,
   /(?:Continuing in|Timeout in) (\d+)s/,
   /Paused · (\d+)s remaining/,
 ]
+
+/**
+ * 宿主自动拒绝倒计时的文案特征(0.4.0-rc.1 起)。
+ * 这是宿主对带 timeoutMs 的阻塞请求施加的截止时间, 不是插件接管的前台等待倒计时;
+ * 装饰链识别它后会保留宿主原样, 不把它当作插件自己的倒计时锚点或隐藏目标。
+ */
+export const HOST_AUTO_REJECT_PATTERNS: readonly RegExp[] = [
+  /(\d+)\s*秒后超时拒绝/,
+  /Rejecting in (\d+)s/,
+ ]
 
 /** 判定宿主是否停在暂停态的文案特征: 暂停态下的剩余秒数不是真实到期时间 */
 export const PAUSED_TEXT_PATTERNS: readonly RegExp[] = [/已暂停/, /Paused/]
@@ -261,8 +274,8 @@ export const AUTO_INFINITE_STORAGE_KEY = 'dsh.question-timeout-protection.auto-i
 
 /*
  * 定位宿主模型选择控件: 只按无障碍标签识别, 类名带构建哈希。
- * 取值不改: 宿主 0.2.2-rc.1 至 0.2.2-rc.3 的 trigger.aria 都是「选择模型，当前 {model}」与「Select model, current {model}」,
- * 前缀匹配成立; scripts/check-translation.mjs 对这两个前缀与宿主标签有显式断言, 改动时同步那处登记。
+ * 取值不改: 受支持宿主的 trigger.aria 前缀为「选择模型，当前 {model}」与「Select model, current {model}」,
+ * 前缀匹配成立; scripts/check-translation.mjs 对这两个前缀与宿主标签有显式断言, scripts/check-host-copy.mjs 会对照已安装宿主源码, 改动时同步那处登记。
  */
 export const MODEL_SELECTOR_BUTTON = 'button[aria-label^="选择模型"], button[aria-label^="Select model"]'
 
@@ -319,7 +332,7 @@ export const DRAFT_SYNC_FAILED_TEXT_EN = 'Draft cannot be delivered'
 export const TAKE_TIME_TEXTS: readonly string[] = ['慢慢回答', 'Take time']
 /*
  * 宿主给推荐项附加的末尾后缀: 单选取第一个, 多选取全部, 这些预选值不是用户的选择。
- * 取值对应宿主 parseRecommendedLabel 的正则(0.3.0-rc.1 与 0.3.0-rc.2 仍为同一条), 宿主改约定时这里要跟;
+ * 取值对应宿主 parseRecommendedLabel 的正则(0.4.0-rc.1 仍为同一条), 宿主改约定时这里要跟;
  * scripts/check-host-copy.mjs 会把它与宿主源码里的正则逐字对账。
  */
 export const RECOMMENDED_SUFFIX_LABELS: readonly string[] = ['recommended', '推荐']
@@ -524,6 +537,9 @@ export const PTC_RUN_TOOL_NAME = 'run_code'
 /** 外层程序未显式声明预算时的兜底值(毫秒), 与宿主 run_code 的缺省预算一致 */
 export const DEFAULT_PTC_BUDGET_MS = 120000
 
+/** 宿主未提供 ptcRuntime.timeout.maxMs 时的上限兜底(毫秒), 与宿主默认配置一致 */
+export const DEFAULT_PTC_MAX_BUDGET_MS = 600000
+
 /** 在外层预算到期前预留的收尾时间(毫秒): 覆盖最多两次取草稿的宽限期(DRAFT_GRACE_MS)与结算竞态 */
 export const PTC_BUDGET_MARGIN_MS = 8000
 
@@ -563,4 +579,3 @@ export const TOOL_ROW_STATE_ATTRIBUTE = 'data-state'
 
 /** 视为提问已被中断的宿主工具行状态: 失败与中止都不再有可作答的卡片 */
 export const TOOL_ROW_FAILED_STATES: readonly string[] = ['error', 'stopped']
-

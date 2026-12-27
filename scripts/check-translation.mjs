@@ -495,25 +495,30 @@ const HOST_LABEL_BASELINE = {
 /*
  * 宿主倒计时与暂停态的识别正则: 它们决定倒计时、无限等待、工具栏开关与自动冻结是否出现。
  * 取值逐字取自 dsh-client-ui-user-questions 的 wait.countdown 与 wait.paused:
- * 0.2.1-rc.2 与 0.2.2-rc.1 的中英文版均为
+ * 受支持宿主(0.3.0-rc.1 与 0.4.0-rc.1)的中英文版均为
  * 「{seconds} 秒后继续工作」「已暂停 · 剩余 {seconds} 秒」
- * 「Continuing in {seconds}s」「Paused · {seconds}s remaining」, 0.2.2-rc.2 与 0.2.2-rc.3 亦为同四句, 四个版本逐字一致;
- * 0.3.0-rc.1 的 dsh-client-ui-user-questions/src/client/locales.ts 仍是同四句(wait.countdown / wait.paused)。
+ * 「Continuing in {seconds}s」「Paused · {seconds}s remaining」。
+ * 0.4.0-rc.1 新增 wait.rejectCountdown 自动拒绝倒计时; 它复用 _waitStatus,
+ * 中文文案「{seconds} 秒后超时拒绝」会被旧的「秒后超时」前缀命中, 因此 COUNTDOWN_PATTERNS 用负向前瞻排除,
+ * HOST_AUTO_REJECT_PATTERNS 单独识别它。
  * 宿主改一处措辞, 装饰整链会静默失效, 因此这里按源码里的正则模式逐字对账。
  */
 const HOST_PATTERN_BASELINE = {
   COUNTDOWN_PATTERNS: [
-    '(\\d+)\\s*秒后(?:继续工作|超时|继续)',
+    '(\\d+)\\s*秒后(?:继续工作|超时(?!拒绝)|继续)',
     '剩余\\s*(\\d+)\\s*秒',
     '(?:Continuing in|Timeout in) (\\d+)s',
     'Paused · (\\d+)s remaining',
+  ],
+  HOST_AUTO_REJECT_PATTERNS: [
+    '(\\d+)\\s*秒后超时拒绝',
+    'Rejecting in (\\d+)s',
   ],
   PAUSED_TEXT_PATTERNS: ['已暂停', 'Paused'],
 }
 
 /*
- * 宿主 wait.countdown / wait.paused 的原始文案, 逐字取自两个受支持版本:
- * temp/pkg-022/ex 下 0.2.2-rc.1 与 temp/ref-pkgs/extracted 下 0.2.1-rc.2 的中英文取值完全相同, 0.2.2-rc.2 与 0.2.2-rc.3 亦相同, 0.3.0-rc.1 同样相同。
+ * 宿主 wait.countdown / wait.paused 的原始文案, 取自受支持宿主 0.3.0-rc.1 与 0.4.0-rc.1 的中英文取值。
  * 与宿主真实包的逐字对账已由 scripts/check-host-copy.mjs 承担, 本表只防插件常量被误改。
  * 用它们渲染成实际界面文本, 再要求识别正则能读出秒数并正确区分暂停态:
  * 只比对正则自身是否改动不够, 宿主措辞一变这里就会先报出来。
@@ -524,12 +529,16 @@ const HOST_WAIT_TEXT_BASELINE = [
   { template: 'Continuing in {seconds}s', paused: false },
   { template: 'Paused · {seconds}s remaining', paused: true },
 ]
+/* 宿主自动拒绝倒计时的原始文案, 逐字取自 0.4.0-rc.1 的 wait.rejectCountdown */
+const HOST_AUTO_REJECT_TEXT_BASELINE = [
+  '{seconds} 秒后超时拒绝',
+  'Rejecting in {seconds}s',
+]
 const HOST_WAIT_SAMPLE_SECONDS = '12'
 
 /*
  * 宿主模型选择控件的无障碍标签前缀。
- * 已核实 dsh-client-ui-model-selection 在 0.2.2-rc.1 至 0.2.2-rc.3 的 trigger.aria 均为
- * 「选择模型，当前 {model}」与「Select model, current {model}」,
+ * 受支持宿主的 trigger.aria 前缀为「选择模型，当前 {model}」与「Select model, current {model}」,
  * MODEL_SELECTOR_BUTTON 按这两个前缀做选择器匹配, 取值不改, 但必须显式断言前缀没有漂移。
  */
 const HOST_MODEL_SELECTOR_PREFIXES = ['选择模型', 'Select model']
@@ -712,6 +721,18 @@ for (const sample of HOST_WAIT_TEXT_BASELINE) {
   const paused = pausedPatterns.some((pattern) => pattern.test(text))
   if (paused !== sample.paused) {
     problems.push('宿主文案 ' + sample.template + ' 的暂停态判定与基线不一致, 需同步 HOST_PATTERN_BASELINE')
+  }
+}
+/* 自动拒绝文案必须被单独识别, 且不能穿过 COUNTDOWN_PATTERNS 变成插件自己的截止时间 */
+const autoRejectPatterns = HOST_PATTERN_BASELINE.HOST_AUTO_REJECT_PATTERNS.map((pattern) => new RegExp(pattern))
+for (const template of HOST_AUTO_REJECT_TEXT_BASELINE) {
+  const text = template.replace('{seconds}', HOST_WAIT_SAMPLE_SECONDS)
+  const seconds = autoRejectPatterns.map((pattern) => pattern.exec(text)?.[1]).find((value) => value !== undefined)
+  if (seconds !== HOST_WAIT_SAMPLE_SECONDS) {
+    problems.push('宿主自动拒绝文案 ' + template + ' 无法由 HOST_AUTO_REJECT_PATTERNS 读出秒数')
+  }
+  if (countdownPatterns.some((pattern) => pattern.test(text))) {
+    problems.push('宿主自动拒绝文案 ' + template + ' 被 COUNTDOWN_PATTERNS 误识别为前台倒计时')
   }
 }
 

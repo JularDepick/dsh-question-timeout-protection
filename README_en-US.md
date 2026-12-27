@@ -1,302 +1,176 @@
-<div align="center">
-
 # dsh-question-timeout-protection
 
-[![Version](https://img.shields.io/badge/Version-0.3.1-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases)
-[![Copyright](https://img.shields.io/badge/Copyright-JularDepick-0066AA)](./COPYRIGHT)
-[![License](https://img.shields.io/badge/License-Apache--2.0-yellow)](./LICENSE)
+Question timeout protection for DeepSeek Harness
 
-English
-| [简体中文](./README.md)
+[中文](./README.md) | English
 
-</div>
+[![Version](https://img.shields.io/badge/Version-0.3.2-green)](https://github.com/JularDepick/dsh-question-timeout-protection/releases) ![License](https://img.shields.io/badge/license-Apache%202.0-blue) ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-green)
 
-A plugin for dsh: once ask_user_question times out, the content you entered will remain in the UI or model context.
+## Overview
 
-## Why you need it
+`dsh-question-timeout-protection` adds timeout protection to model questions in DeepSeek Harness (dsh). When a dsh question wait expires, options already selected or text already typed but not submitted are not passed to the model context; the UI also gives no clear sense of the remaining time and offers no way to pause the wait. The plugin leaves user presets and the `ask_user_question` tool name unchanged. It adds a countdown and near-expiry warning, indefinite waiting, timed-out draft handoff and read-only UI review, and makes timed questions inside `run_code` settle before the outer execution budget expires.
 
-A dsh question blocks by default: once the model asks, it waits, and if you step away the whole conversation sits there. Switch to a timed wait and another problem appears: when the clock runs out, whatever you had already selected and typed is dropped, and the model only learns that it timed out, not what you were about to say.
+Current version: `0.3.2`.
 
-This plugin adds three things: you can see how much time is left, you can pause the wait, and the content at the moment of the timeout is not lost.
+## Features
 
-## What you get
+- **Countdown and near-expiry warning**: Timed questions taken over by the plugin show the remaining seconds at the top right of the card; during the last `warningSeconds` seconds (5 by default), the countdown flashes in red.
+- **Indefinite waiting**: The 'Wait indefinitely' button to the right of the countdown pauses this question's countdown until the user submits an answer. The plugin first registers the pause with the server and pauses the host wait after acknowledgement; the model then stays blocked instead of settling at the original timeout.
+- **Automatic indefinite waiting**: The composer toolbar provides an 'Auto wait indefinitely' toggle to the left of the model selector. When enabled, the question currently waiting is frozen immediately and every later question also enters indefinite waiting. The setting is stored in browser `localStorage` and survives refreshes. Turning it off restores timing for new questions; questions already frozen stay frozen.
+- **Draft injection on timeout**: While a question waits, the client continuously collects selected options and custom input per question. On timeout, the draft returns to the model in the same `pending` tool result, with `selected` and `custom` kept per question and the timeout note in that result. Only questions with a selection or typed text are included. Injection is on by default; when only 'Inject into context' is turned off, the UI keeps the draft but the model does not receive it.
+- **Answering after timeout**: By default, after timeout the card is collapsed while the host's original 'Answer' entry and waiting note remain. Clicking 'Answer' on the question row reopens the card; a later reply reaches the model as a user message through the host's late-reply path. A collapsed card stays collapsed across session switches and refreshes and only reopens when the user clicks 'Answer'. With 'Answer after timeout' cleared, the card is collapsed, the entry is hidden, and the round no longer accepts answers.
+- **Card enhancements and draft review**: The square marker of a selected single-choice option gets a background fill. Single-choice custom answers get their own radio button; typed custom content is kept after switching back to a preset option, with an entry to restore it. After timeout, when the host's 'Answer' entry is unavailable, the question tool row shows a 'Question · timed-out draft' bubble that opens a read-only, per-question panel showing the draft as it stood at timeout.
+- **PTC outer-budget protection**: For questions inside `run_code`, the plugin reads the outer program's execution budget and makes timed questions and indefinite waits settle with `pending` before that budget expires; when a draft exists and injection is on, the draft comes back with the result. Explicit `timeoutMs` values and the default budget are clamped to the host's `maxMs`. If too little budget remains, no card opens; the tool returns an error telling the model to raise the outer budget. Indefinite waiting cannot exceed the outer budget.
 
-| Capability | What you will see |
-|:---:|:---:|
-| Countdown | The question card shows the remaining seconds at its top right, ticking down |
-| Warning | In the final seconds the number turns red and blinks |
-| Wait indefinitely | A button next to the countdown; one click removes the deadline until you submit, or the page or session ends |
-| Auto wait indefinitely | A toolbar switch that puts every new question into indefinite wait |
-| Selection fill | A chosen single-choice option fills the square marker in front of it |
-| Timeout draft | The options you selected and the text you typed are kept at the moment of the timeout |
-| Answer after timeout | The host's own "Answer" entry stays available by default, so a reply you send later reaches the model as a user message |
-| Draft review | After a timeout the question row shows a bubble button; click it to read what you had entered (shown only when the host entry is unavailable) |
-| Context injection | When on, the draft returns to the model context with the tool result |
+Draft injection has length limits: 1,200 characters per question and 6,000 characters in total. Excess text is truncated and noted in the same `pending` result. The state channel accepts request bodies up to 256 KiB; above that, the UI reports that the draft is too large to deliver. With draft fallback and injection on, if no snapshot ever arrives, the `pending` result includes `draftMissing: true` so the model does not mistake a missing snapshot for no user input.
 
-## Install
+## Installation and prerequisites
 
-### Requirements
+### Prerequisites
 
-- dsh within `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0`; installation and startup refuse anything outside it
-- Node.js >= 20
+- dsh: `>=0.4.0-rc.1 <0.4.1-0 || >=0.3.0-rc.1 <0.4.0-0`. This covers the 0.3.0 line from `0.3.0-rc.1` and the 0.4.0 line from `0.4.0-rc.1`; versions below `0.3.0-rc.1` are no longer supported. Installation and profile startup validate this range.
+- Node.js `>=20`. This is the plugin's own requirement; dsh's Node.js requirement is defined by the release notes for the corresponding dsh version.
+- Countdown, indefinite waiting, and draft handoff require a dsh Web deployment with a web client and the host HTTP service. Without a web client, the server still settles at timeout, but indefinite waiting and draft reporting are unavailable.
+- Building from source also requires pnpm.
 
-### Option A: install from npm
+The examples below use a profile named `web`; replace it with the profile you use. Restart that profile after installation.
 
-dsh installs plugins from npm natively:
+### Install from npm
 
-```
-dsh plugin --profile <profile> add dsh-question-timeout-protection
+```sh
+dsh plugin --profile web add dsh-question-timeout-protection@0.3.2
 ```
 
-Installing by package name takes whatever the npm latest tag points at. If latest does not point at 0.3.1 yet (publication delay or still on an older version), pin it with `dsh plugin --profile <profile> add dsh-question-timeout-protection@0.3.1` or use Options B to D (source or tarball). Versions 0.1.2 and earlier declare a dsh ceiling no higher than `0.2.2-rc.2`, so installation and startup reject them on dsh `0.2.2-rc.3` and later; pin such an older version with `dsh plugin --profile <profile> add dsh-question-timeout-protection@<version>`. Versions from 0.1.3 on support up to `<0.2.3-rc.1`; from 0.2.0 on they use the same two-segment form, covering `0.2.1-rc.1` up to `<0.2.3-rc.1` (including `0.2.2-rc.x` and the `0.2.2` release). Version 0.3.0 narrows the target to the 0.2.2 and 0.3.0 lines, and version 0.3.1 moves the ceiling to `<0.3.1-rc.0`: it declares dsh `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` and no longer accepts dsh 0.2.1 or earlier; earlier plugin releases support only their own host lines and are rejected on dsh 0.3.0; use them with their matching host and pin them as `@<version>`, or install from source or a tarball through Options B to D.
+### Install from source
 
-### Option B: build from source
-
-For using the plugin straight from this repository:
-
-```
+```sh
+git clone https://github.com/JularDepick/dsh-question-timeout-protection.git
+cd dsh-question-timeout-protection
 pnpm install
-pnpm pack
-# pick one: relative path or absolute path
-dsh plugin --profile <profile> add ./release/<tarball>
-dsh plugin --profile <profile> add <absolute path>
+pnpm build
+dsh plugin --profile web add "<absolute-repo-path>"
 ```
 
-`pnpm pack` builds first, then moves the tarball into `release/` at the repository root under a name like `dsh-question-timeout-protection-0.3.1.tgz`. Where a sandbox blocks lifecycle scripts, use `pnpm run pack:release` for the same artifact. A path passed to `add` is resolved against your current directory only when it starts with `./` or `../`; otherwise it is treated as a package name and looked up in the registry.
+Use absolute paths for source checkouts and tarballs.
 
-### Option C: install from the GitHub source
+### Install from a tarball
 
-Use `github:JularDepick/dsh-question-timeout-protection#<commit>` as the package name; `prepare` runs the build.
-
-pnpm 10 and newer block dependency build scripts by default, so the first `add` fails and prints a package key. Put that key into this profile's `pnpm-workspace.yaml`:
-
-```
-allowBuilds:
-  dsh-question-timeout-protection: true
+```sh
+dsh plugin --profile web add "<absolute-path-to-tarball>"
 ```
 
-`allowBuilds` is available from pnpm 10.26; on earlier 10.x put the same package key into an `onlyBuiltDependencies` list.
-
-Then run `add` again. Without this step the install lands with no build output and the plugin does not work.
-
-### Option D: install from a release tarball
-
-Download the tarball for the version you want and install it directly:
-
-```
-# pick one: relative path or absolute path
-dsh plugin --profile <profile> add ./release/<tarball>
-dsh plugin --profile <profile> add <absolute path>
-```
-
-No build is needed and the pnpm build-script policy does not apply.
-
-## Quick start
-
-1. Install the plugin into your profile with any option above
-2. Restart dsh
-3. Ask the model something so it asks you back; a countdown appears at the card's top right, and you can pause it with "Wait indefinitely" next to it
+Use a tarball attached to a Release, or run `pnpm install` and `pnpm run pack:release` in this repository, then use `release/dsh-question-timeout-protection-0.3.2.tgz`.
 
 ## Usage
 
-### Countdown and warning
+After installation, the model still calls `ask_user_question`. The plugin registers a tool of the same name in each agent scope, so user presets need no changes.
 
-The countdown appears only on a **live question**, and it follows the plugin's own deadline: focusing the input or starting to type does not pause it. The deadline comes from the top-level `timeout` (seconds) the model passes to the question tool; without one the plugin uses its `timeoutSeconds` setting (120 by default). A `timeout` placed inside a question item is a misuse; the plugin only falls back to the first valid value found there when the top-level one is absent (`-1`, `0` and fractions are skipped). During the last seconds the number turns red and blinks. Once the deadline passes, the plugin withdraws its countdown and failure hints and restores the card to the host's own wait state; once the settlement arrives the card is always withdrawn: `allow` mode (the default) keeps the host's Answer entry and its wait note so you can still answer, while `block` mode hides that entry and does not let it be reopened.
+### UI controls
 
-Historical questions and settled answers never show a countdown.
+| Control | Location | Behavior |
+|:---:|:---:|:---:|
+| Countdown | Top right of an in-progress question card taken over by the plugin | Shows seconds remaining; flashes in red during the last `warningSeconds` seconds. |
+| Wait indefinitely | Right of the countdown | Freezes this question's countdown and keeps blocking until the user submits; requires the state channel. |
+| Auto wait indefinitely | Composer toolbar, left of the model selector | Freezes the current waiting question immediately when enabled, and makes later questions wait indefinitely as well; stored in `localStorage` and survives refreshes. Turning it off affects new questions only. |
+| Question · timed-out draft | Question tool row with a recorded timed-out draft | Shown only when the host's 'Answer' entry is unavailable; opens a read-only draft panel with the selected options and custom input per question at timeout. |
 
-### Wait indefinitely
+The 'Auto wait indefinitely' toggle is shown only when both card enhancements and indefinite waiting are enabled.
 
-The "Wait indefinitely" button sits next to the countdown. Clicking it removes the deadline for this question and freezes the countdown as "Paused" until you submit, or the page or session ends.
+### Timeout behavior
 
-Clicking it freezes the countdown immediately and registers the wait with the server; if that registration fails or the reply times out the freeze is withdrawn, the host keeps counting, the countdown slot reads "Cannot wait indefinitely" instead, and that round is handed back to the host.
+- Submitted in time: the submitted answers are used; timeout draft fallback is not triggered.
+- Expired without a submission: the tool returns `pending: true`, the original foreground wait ends, and the model can continue. When injection is on and the draft is non-empty, the same result carries the per-question `draft` and timeout note; the model receives a draft, not user confirmation.
+- Late answers are allowed by default: the card is collapsed while the host's original 'Answer' entry and waiting note remain. A collapsed card stays collapsed across session switches and refreshes and only reopens when the user clicks 'Answer'. A later reply reaches the model as a new user message and does not rewrite the `pending` result already returned.
+- UI review: the plugin keeps the timed-out draft in memory. When the host's answer entry is unavailable, open the read-only bubble on the question tool row to view it.
 
-### Auto wait indefinitely
+### `timeout` parameter
 
-The composer toolbar carries an "Auto wait indefinitely" switch to the left of the model selector. When on, every new question enters indefinite wait automatically, and a question already waiting freezes right away, exactly as if you had clicked "Wait indefinitely" once.
+The top-level `timeout` parameter of `ask_user_question` applies to the whole question batch and accepts `-1` or an integer from 1 to 2147483. If the model omits it, `timeoutSeconds` is used. `-1` means a required answer: it uses the host's blocking wait and does not use this plugin's timeout draft fallback or PTC outer-budget convergence.
 
-The switch state lives in browser storage and survives a refresh. Turning it off affects only later questions: frozen questions stay frozen and end when you submit. With several tabs on the same session, toggling the switch in one page is picked up by the others on their next scan, and a question that is still waiting freezes too.
+## Configuration
 
-The switch appears only while card enhancements and indefinite wait are both on.
+Open the 'Question timeout protection' section at the top of the plugin details page in dsh Web. There are only two editable checkboxes; changes are written to host configuration immediately, with no save button.
 
-### Answering after a timeout
+| Page option | Default | Writes and behavior |
+|:---:|:---:|:---:|
+| Inject into context | Checked | Checked writes `fallback: both`; cleared writes `fallback: ui`. When checked, the timed-out draft enters the model context with the tool result; when cleared, it remains in the UI only. |
+| Answer after timeout | Checked | Checked writes `lateAnswer: allow`; cleared writes `block`. `allow` keeps the host answer entry and waiting note, and a later reply arrives as a user message; `block` collapses the card and hides the entry, and the round no longer accepts answers. |
 
-A timeout ends that round of waiting; it does not seal the question. By default the plugin keeps the host's own "Answer" entry and its "continued; answer still available" note: the card is still withdrawn (otherwise it occupies the message composer), but you can reopen it from that entry at any time and submit, and the reply reaches the model as a user message.
+The page lists UI draft retention, card enhancements, indefinite waiting, and timeout draft fallback as fixed rows. The last three map to the schema fields `cardEnhancements`, `infiniteWait`, and `draftFallback`; all default to `true` and can still be set through plugin configuration. Fields not exposed on the page (`timeoutSeconds`, `warningSeconds`, and the three switches above) can be written under `config` on this plugin's row in the profile's `cordis.patch.yml`, for example `config: { timeoutSeconds: 300 }`. The patch replaces that row's `config` as a whole, so omitted keys fall back to schema defaults and any existing custom values must be restated.
 
-Withdrawal is stable: the plugin remembers which cards it has already withdrawn, so after you switch sessions (including switching to a subagent session and back) or refresh the page, when the host renders the card again the plugin withdraws it again instead of letting it pop open, and only the "Answer" entry on the question row reopens it. A card you close yourself with the close button stays withdrawn under the same rule.
+### Configuration fields
 
-With "Answer after timeout" cleared, the plugin treats that round as no longer answerable: it withdraws the card and, normally, hides the host entry and its wait text, and the model's timeout notice is worded accordingly. When the UI language is not Chinese or English, or card enhancements are off, the host entry may stay visible (see the language and enhancement notes below); a reply you send then still arrives as a user message.
-
-The value is captured when each question settles on timeout: changing the setting afterwards affects only later questions, and a round already settled one way does not change, so a reply you are in the middle of typing is not taken away.
-
-### Timeout draft and read-only review
-
-At the moment of a timeout the plugin keeps the options you selected and the text you typed in memory. When the host's own Answer entry is unavailable, that question's tool call row shows a bubble button; clicking it pops a read-only floating card beside it with your selections and notes per question. The panel itself offers no way to answer: replying goes through the host's card.
-
-The bubble is a fallback entry: while the host's "Answer" entry is available it takes over and no bubble appears; when that entry is hidden ("Answer after timeout" cleared) or the plugin cannot recognize it (a UI language outside the labels it knows: Chinese, English, and the Japanese 「回答」 / 「回答を表示」), the bubble carries the read-only review. When the draft is empty, meaning you neither selected nor typed anything, no bubble appears.
-
-The draft lives only in memory, so a page refresh loses the bubbles and their records.
-
-### Custom text in single-choice questions
-
-The host treats "the custom field has text" as "the custom answer is chosen", so a preset option and custom text cannot coexist, and clicking an option clears what you typed. The plugin makes the choice explicit: a radio button sits to the left of the custom field, on equal footing with the preset options, and only that button decides whether the custom answer is chosen — not whether the field has text.
-
-- Custom chosen: the preset options lose their selected fill, the answer carries the custom text and an empty selection
-- A preset option chosen: your custom text is not lost; a "Custom answer kept: … (click to use it)" button appears under the field, and clicking it switches back
-- Custom chosen with an empty field: the host's own validation blocks submission (it asks you to answer first); the plugin adds no extra interception
-- Multiple-choice questions are unaffected; custom text and options still coexist there
-- The typed custom text and whether it is selected are written to localStorage, so they survive a refresh (the most recent 64 calls are kept)
-
-### Context injection
-
-This is on by default. While you are answering, the client always reports draft snapshots to the server (the adapter never reads the `fallback` mode; only the settings page maps its checkbox to it); the server decides whether to use them. When on, expiry takes the latest snapshot and returns it to the model context through the tool's pending result, per question, each keeping its own selections and notes; when off, the snapshot stays on the server and is cleared when the call ends.
-
-The timeout notice and the draft share that one result. When a draft comes back, the notice tells the model to judge how complete it is and decide the next step, not to reveal that judgment to you, and to summarize the decision about this question after that next step.
-
-With this off, the plugin only withdraws the card and hands the model no draft.
-
-### Configuration
-
-The config page sits at the **top of the plugin detail view**, not inside "Components". "Inject into context" and "Answer after timeout" can both be changed, and a toggle writes immediately without any save or refresh. The page lists "keep the draft in the UI" and the three fixed features below as fixed rows for reference; none of them has a switch.
-
-| Option | Values | Default | UI | Description |
-|:---:|:---:|:---:|:---:|:---:|
-| `fallback` | `ui` / `context` / `both` | `both` | One switch | Timeout fallback. The page only offers "Inject into context": checked writes `both`, unchecked writes `ui`. Keeping the draft in the UI is always on, so `context` never appears |
-| `cardEnhancements` | boolean | `true` | Fixed | Decoration only: countdown and warning blink, a background fill on the square marker of the selected single-choice option, the custom-answer radio and its kept-content hint, the question bubble, and hiding the host card's own wait status text and collapse controls (the tool row's "continued; answer still available" note is not included; see "Answering after a timeout"). When off no decoration appears, while the timeout wrap-up still runs: the card that should be withdrawn is still withdrawn (the row-level entry hiding in `block` mode only runs while card enhancements are on), and the draft is still reported per the configuration above |
-| `infiniteWait` | boolean | `true` | Fixed | Provides the "Wait indefinitely" button and the toolbar switch; turning it off removes both |
-| `draftFallback` | boolean | `true` | Fixed | Timeout wrap-up switch. When off the client neither withdraws the card nor reports the draft and hands that question back to the host; the plugin still settles the wait on time |
-| `lateAnswer` | `allow` / `block` | `allow` | One switch | Whether the answer entry survives a timeout. The page offers "Answer after timeout": checked writes `allow`, unchecked writes `block`. `allow` keeps the host entry and its wait note, and a later reply arrives as a user message; `block` withdraws the card, hides the host entry, and the round can no longer be answered |
-| `warningSeconds` | number | 5 | Not exposed | Seconds remaining when the red warning starts, from 1 to 60 |
-| `timeoutSeconds` | number | 120 | Not exposed | Wait seconds used when the model does not pass one explicitly, from 1 to 2147483. This is the plugin's own default; the host's built-in timed question tool also defaults to 120, but that is a different source |
-
-The last two are not exposed in the UI; write them into this plugin's row under `config` in the profile's `cordis.patch.yml`, for example `config: { timeoutSeconds: 300 }` for a 300-second wait. Out-of-range values fail loudly at load time. The three fixed features are switched off the same way, for example `config: { cardEnhancements: false }`; the patch replaces that row's `config` as a whole, so keys you leave out fall back to the schema defaults; restate any other custom value that row already had if you want to keep it.
+| Field | Default | Description |
+|:---:|:---:|:---:|
+| `fallback` | `both` | Fallback scope for timed-out drafts. `ui`: keep in the UI only; `context`: inject into context; `both`: both. UI retention is always on, so `context` and `both` behave the same. The page's 'Inject into context' checkbox writes `both` when checked and `ui` when cleared. |
+| `lateAnswer` | `allow` | Whether late answers are allowed after timeout. `allow`: keep the host's 'Answer' entry and waiting note; `block`: collapse the card, hide the entry, and stop accepting answers for this round. The page checkbox writes `allow` when checked and `block` when cleared. |
+| `timeoutSeconds` | `120` | Default wait in seconds for the whole question batch when the model omits `timeout`. Range: 1 to 2147483. Not exposed on the settings page. |
+| `warningSeconds` | `5` | Number of seconds remaining when the countdown starts flashing red. Range: 1 to 60. Not exposed on the settings page. |
+| `cardEnhancements` | `true` | Master switch for card UI enhancements. When off, decorations such as the countdown, Wait indefinitely button, auto toggle, and draft bubble are not shown; timeout settlement and draft reporting still run, but the host answer entry and waiting copy are no longer hidden. The settings page offers no switch. |
+| `infiniteWait` | `true` | Whether to provide the 'Wait indefinitely' button and the continued blocking behavior after clicking it. When off, the Auto wait indefinitely toggle is hidden as well. The settings page offers no switch. |
+| `draftFallback` | `true` | Whether timeout draft fallback is enabled. When off, timeout returns a `pending` timeout note only: the card is not collapsed, and no draft is reported or shown as a bubble. The settings page offers no switch. |
 
 ## Compatibility
 
-| Item | Version |
+`engines.dsh` declares the compatible range `>=0.4.0-rc.1 <0.4.1-0 || >=0.3.0-rc.1 <0.4.0-0`. Versions below `0.3.0-rc.1` are no longer supported.
+
+| dsh version | Verification |
 |:---:|:---:|
-| dsh | `>=0.2.2-rc.0 <0.3.0-rc.0 || >=0.3.0-rc.0 <0.3.1-rc.0` |
-| Node.js | >= 20 |
+| `0.4.0-rc.1` | Passed live testing in dsh web under WSL |
+| `0.3.0-rc.1`, `0.3.0-rc.2` | Previously verified on real hosts |
 
-The Node.js requirement of the host dsh itself follows the release notes of the matching version. Verified with real UI interaction on `0.2.2-rc.5` and `0.3.0-rc.1`, and on `0.3.0-rc.2` for loading, question takeover and the state channel (token, draft reporting, call-id validation); the remaining versions in range are not verified one by one, so confirm the countdown and "Wait indefinitely" work in your own deployment before upgrading. The ceiling `<0.3.1-rc.0` also excludes the 0.3.1 final release: once dsh 0.3.1 ships, this version is rejected at install and profile start, so update the plugin to a release that admits it.
+Other versions in the range are declared compatible by `engines.dsh`; they have not each been verified on a real host.
 
-The range is split in two to satisfy both checks. The host evaluates it with `includePrerelease`, where the single `>=0.2.2-rc.0 <0.3.1-rc.0` suffices, but npm and pnpm verify peer dependencies with strict semver: a prerelease version passes only when the range carries a prerelease comparator of the same `major.minor.patch` tuple. The single range names only the 0.2.2 and 0.3.1-rc.0 prereleases, so 0.3.0-rc.x is rejected on the peer side. Naming the 0.3.0 prerelease in a second segment makes both checks accept the same set, and the union is still equivalent to `>=0.2.2-rc.0 <0.3.1-rc.0`. The upper bound is written as `<0.3.1-rc.0` rather than `<0.3.1` so the `includePrerelease` check also rejects 0.3.1-rc.0 and later prereleases.
+### Known limitations
 
-## FAQ
+- **PTC required answers**: `timeout=-1` does not take part in outer-budget convergence and may still be hard-stopped by the host when the `run_code` budget expires.
+- **UI languages**: UI enhancements work with Chinese and English copy. Under other UI languages supported by the host, the countdown, Wait indefinitely button, and toolbar auto toggle do not appear; plugin-drawn draft bubbles and settings text fall back to English. Timeout settlement still runs, and the host's Answer entry and waiting copy generally remain visible.
+- **Host coupling**: Card enhancements depend on the host DOM structure, hashed class names, UI copy, the session projection, and configuration services. Host changes can break the corresponding enhancement; some paths only log `console.warn`. If the host's `sessions` service or `userQuestions` projection is missing or renamed, the card may not collapse on timeout and the bubble may not appear; a question that is still waiting continues to report its draft, which can return with the tool result.
+- **Drafts live only in memory**: The plugin does not persist timed-out draft snapshots. Refreshing loses read-only bubbles and timed-out draft records; a question still waiting is re-evaluated from the host's draft and taken over again. When multiple tabs open the same session, the server keeps one snapshot per call and a later report overwrites an earlier one.
+- **Web state channel required**: The state channel is mounted on the host's own HTTP service. Without a web client, Wait indefinitely and draft reporting are unavailable; the server still settles at timeout, but the model receives no draft. If the channel is unreachable, the countdown position shows 'Cannot wait indefinitely' and the round is handed back to the host's original path; the plugin does not collapse the card.
+- **Subscription limits**: At most 8 session projections are subscribed at once. Beyond that, the least recently seen sessions fall back to one-second polling and their timeout takeover is delayed. A session that has been away from the UI for more than 10 minutes also releases its subscription and falls back to polling. The polling fallback is also capped; beyond that, timeout fallback may stop working for the affected sessions.
+- **Deployment security**: The state channel uses a page token, Host validation, and same-origin checks, but these checks are not a network boundary under non-loopback bindings. Loopback-only deployment is recommended.
+- **macOS desktop overlay**: The plugin-drawn draft overlay is attached to `body`. In the macOS desktop app, when it is close to the top of the window it may fall into the window's top clearance band or be treated as a drag region. The web client is unaffected.
 
-**Will my input be lost when the question times out**
+## Updating and uninstalling
 
-Not on this page. At the timeout the plugin keeps your selections and typed text in memory; when the host entry is unavailable it records them in that question row's bubble, which you can open read-only. A page refresh does erase that record.
+To update from npm, run `add` again with the target version:
 
-**Can the model see what I typed**
-
-It depends on the "Inject into context" checkbox. When checked the draft reaches the model context with the tool result; when unchecked it stays in the UI only.
-
-**Why did the card disappear**
-
-Because that question timed out and the plugin took it over. The card is withdrawn so it neither holds the composer nor leaves a dialog you can no longer answer. Once withdrawn, switching sessions or refreshing the page does not make it pop open again. "Answer after timeout" is on by default, so the "Answer" entry on the question row reopens the card for you; with it cleared the card does not appear (and the entry is hidden under Chinese or English with enhancements on), and the bubble on the question row offers the read-only review instead (no bubble when nothing was selected or typed at the timeout).
-
-**Why is there no countdown on my screen**
-
-Common reasons include: card enhancements are off; that question was a blocking one the model marked with `-1`; your UI language is neither Chinese nor English; or the card's top-right action area cannot be found after a host redesign, so the plugin cannot insert its countdown and only logs one console.warn. Also, on a page refresh, when the card is already in its editing or waiting state the plugin cannot restore the deadline, so no countdown appears until the card returns to counting.
-
-**What happens after I click "Wait indefinitely"**
-
-This question no longer has a deadline and the model keeps waiting until you submit, or the page or session ends. If the state channel is unavailable the button does not take effect: nothing stays frozen, the countdown slot reads "Cannot wait indefinitely", and that round is handed back to the host, which keeps it answerable.
-
-**The bubble is gone after a refresh**
-
-The draft lives in memory only and is never persisted, so a refresh loses the bubbles and records on this page. A still-waiting question is re-evaluated from the host's persisted draft.
-
-**Do I need to edit my presets**
-
-No. The plugin registers an identically named question tool in each agent scope, shadowing the host's blocking question because the nearest scope wins.
-
-**Will it submit answers for me**
-
-No. A timeout never selects an option and never submits a draft as a formal answer.
-
-## Known limits
-
-**Depends on the host UI**
-
-Cards and tool rows are located through host class-name suffixes, `data-question-key`, `data-chat-call-id` and `aria-checked`; host controls are recognized by their Chinese or English labels (the Japanese `回答` is identical to the Chinese one, so that entry matches too); when restoring the host entry after settlement the plugin also recognizes `查看回答` / `View answers` / `回答を表示`. The toolbar switch prefers the model selector's accessible name, falls back to structural placement inside the composer toolbar, then to a document-wide lookup, and logs one console.warn per reason instead of failing silently. If the host changes those structures or labels the matching enhancement stops working; the recognition labels and selectors live in the source constants file.
-
-**Depends on the host question projection**
-
-The client relies on the userQuestions projection of the host sessions service to tell whether a question entered the continued state; draft reporting, the timeout wrap-up and the bubble all follow it. If that service is missing or the interface is renamed the plugin logs one console.warn per session: the countdown and card decoration stay, and while the card still shows the host waiting state the draft is still reported and still rides the tool result back to the model, but the wrap-up does not run and no bubble appears.
-
-**Session subscription cap**
-
-At most 8 sessions keep a projection subscription at once. Beyond that the least recently seen session degrades to per-second polling and its timeout takeover arrives later; the polling fallback is also capped at 8, and past that the least recently seen session is released, so its timeout fallback may stop working.
-
-**No persistence**
-
-The draft lives in client memory, so a refresh loses the bubbles and their records. A still-waiting question is re-evaluated from the host's persisted draft and taken over when the takeover conditions hold; settled rows are not restored. The withdrawn state is stored separately in browser storage, apart from the draft, so a refresh keeps the card withdrawn.
-
-**Indefinite wait and draft reporting need the web client**
-
-Both share one token-protected channel mounted on the host's own HTTP service, same-origin with the UI. The page fetches the token first and then reports; without the token neither capability works. The channel also checks the request Host: it must be a loopback address (127.0.0.1 / localhost / [::1]) or exactly the origin the host itself publishes; going through a reverse proxy under another name is rejected. When the host binds a non-loopback address (a container or a LAN), the token endpoint additionally requires the browser's same-origin request marker, but that only raises the bar; it is not a network boundary, and another machine on the same network can still forge the headers, fetch the token and post drafts. Prefer using this channel on loopback deployments only. In a deployment without the web client the server still settles the timeout, but the draft never reaches the model context and indefinite wait has no effect.
-
-**UI languages**
-
-dsh 0.2.2-rc.1 ships eight UI languages while the plugin bundles Chinese and English labels only (the host answer entry additionally tolerates the Japanese same-shape label). Under other locales the countdown, the wait-indefinitely button and the toolbar switch are not rendered, and the plugin's own bubble and config page fall back to English; the timeout wrap-up still runs and the card is still withdrawn (withdrawal goes through the host card object's own interface, not UI labels), and the host answer entry and its wait text mostly stay visible.
-
-**Bounded by the enclosing program budget in PTC mode**
-
-When the model asks from inside `run_code` (PTC mode), that question lives only as long as the enclosing program's elapsed-time budget: on expiry the host stops the program hard and aborts the in-flight question, so the on-screen countdown disappears mid-way and the draft never reaches the model. The plugin records the enclosing budget while the question is live and shrinks its wait to "remaining budget minus the settle margin": the question settles itself as a timeout before the budget expires, the draft still rides the pending result back to the model, and the countdown shows the shrunk duration. When the usable time left after the settle margin is under two seconds no card is opened; the call fails immediately as budget-insufficient and the model is told to raise the enclosing budget, so no answerable card is left behind. Indefinite wait cannot outlive the enclosing budget: a frozen question still ends when the budget expires, though its draft is kept. An interrupted question leaves a read-only bubble on the tool row so the draft as it stood at that moment can still be read. A run_code nested inside another run_code shrinks the wait to the inner budget; the budget clock starts when the program is actually dispatched, so latency from earlier wrappers does not count against it; when the draft rides the pending result back to the model it is capped per question and per round, and the same result says so, so an oversized draft is not swallowed whole by the host's tool-result pruning.
-
-**Other**
-
-- The plugin times the wait itself: on expiry it settles the timeout and releases the host-side foreground wait, and an answer you actually submitted before that moment still wins
-- With "Answer after timeout" on (the default) the card is still withdrawn to free the composer, while the host's "Answer" entry and its wait note stay visible; a later reply arrives through the host's late-reply channel as a user message, and such rows no longer show the plugin's read-only bubble
-- With "Answer after timeout" cleared the plugin withdraws the card and hides the host entry and its wait text; when card enhancements are off the row-level hiding does not run (the decoration chain is skipped entirely), so the host entry stays visible, but that round is already withdrawn and reopening it withdraws it again — keep this option on if you want to answer after a timeout; once the host has rebuilt the same call's card more than the maximum number of times in a row within one second (20 by default) the plugin hands the seat back to the host and that card becomes answerable again. A withdrawn record is dropped only when that round can no longer be answered (settled or discarded), and at most 128 records are kept; a question that is still answerable stays withdrawn
-- With several tabs on the same session the server keeps one draft snapshot per call id, so a later tab overwrites the one reported earlier
-- Only the latest 200 draft records in bubbles are kept, so older bubbles can no longer be opened
-- dsh 0.2.2-rc.1 pre-selects recommended options when a card opens, and the plugin recognizes those presets by matching the original option labels from the projection, then decides per question as a whole set: it strips them only when the selection equals the presets exactly, so a recommended option you actually picked (the in-memory interaction record is gone after a refresh) is not stripped into an empty draft; in multiple choice, once you click any option the remaining presets are kept under the host's own submit semantics
-- Skipping every question without any selection or typed text counts as an empty draft, so that timeout closes the card
-- The draft is merged per question from three sources: the host's persisted record wins when it has content; when that question's record is empty and the question on screen has a live value, the live value is used; only when neither is available does the plugin fall back to its own snapshot; when the live value is read, selected labels come from the host's screen-reader text, which may drop suffixes such as "(Recommended)"
-- On the macOS desktop app, dsh 0.2.2-rc.2 allows window dragging only inside header rows carrying `data-window-drag`, and the host automatically excludes drag on controls inside a `data-window-drag-controls` container; a custom overlay covering a drag row must declare `data-window-drag-exclude` to stay interactive, and `--dsh-frame-top-clearance` reserves a strip at the top. The plugin's draft panel is attached to the body and declares neither, so near the top of the window it may fall into the reserved strip. The panel holds no clickable controls, so the effect is positional only; the web client is unaffected
-- The timeout notice injected for the model is Chinese-only, so on an English UI the model still receives Chinese text
-- A draft over the 256 KiB per-report limit makes the UI read "Draft too large; not delivered", which does not count towards consecutive failures and retries at a fixed interval (about five seconds), so trimming the text restores reporting; while over the limit the model receives the last snapshot that got through, which may lag behind what you have typed; after three consecutive failures that question is judged channel-unavailable, the plugin stops taking it over and the card returns to the host and stays answerable
-- With the same session open in several tabs, clicking "Wait indefinitely" in one tab only registers on the server: the other tabs keep counting down, then hand the card back to the host as an expired-but-unsettled round. The model does not settle there, so nothing is lost; only the tabs disagree on screen
-
-## Update and uninstall
-
-Remove the old version before installing a new one:
-
+```sh
+dsh plugin --profile web add dsh-question-timeout-protection@0.3.2
 ```
-dsh plugin --profile <profile> remove dsh-question-timeout-protection
-dsh plugin --profile <profile> add <new package or tarball>
+
+Replace `0.3.2` with the version to install. For a tarball install, run `add` again with the new tarball's absolute path. For a linked source install, update the checkout, run `pnpm install` and `pnpm build` again. After an update or hot reload, refresh any open dsh Web pages so the new client takes effect; then restart the profile.
+
+Uninstall:
+
+```sh
+dsh plugin --profile web remove dsh-question-timeout-protection
 ```
 
 To disable without uninstalling, disable the plugin row by id in that profile's `cordis.patch.yml`:
 
-```
+```yaml
 - id: question-timeout-protection
   disabled: true
 ```
 
+Restart the profile after uninstalling or disabling as well.
+
 ## Development
 
-```
-pnpm install
-pnpm build
-pnpm typecheck
-pnpm run check:translation
-```
+Requires Node.js `>=20` and pnpm. Run these commands from the repository root:
 
-`pnpm run check:translation` verifies the three translation files, the config-page dictionary and the visible UI text constants against each other, and checks that a text change also updates the maintenance timestamp.
-
-`src/translation/*.ini` mirrors one set of wording and is not read by the UI: visible text comes from `src/constants.ts` and `src/client/i18n.ts`, so a wording change must update those and the three ini files together.
+| Command | Purpose |
+|:---:|:---:|
+| `pnpm install` | Install dependencies from the lockfile |
+| `pnpm build` | Build server and client artifacts |
+| `pnpm typecheck` | Run the type checker |
+| `pnpm test` | Run blocker regression tests |
+| `pnpm run check:translation` | Check translation key sets and placeholders for consistency |
+| `pnpm run check:host-copy` | Check host recognition copy against the installed host packages |
+| `pnpm run pack:release` | Run the release gates and produce the versioned tarball and `latest` alias under `release/` |
 
 ## License
 
-This project is licensed under the [Apache License 2.0](./LICENSE). The copyright notice is in [COPYRIGHT](./COPYRIGHT).
-
-Copyright (c) 2026 JularDepick
-
-## Related links
-
-- dsh repository: https://github.com/deepseek-ai/deepseek-harness
-- dsh plugin development docs: https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/user/develop
+Licensed under the Apache License 2.0. See [LICENSE](./LICENSE).
