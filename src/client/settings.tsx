@@ -8,6 +8,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import type { JSX } from 'react'
 import {
   DEFAULT_FALLBACK_MODE,
   DEFAULT_LATE_ANSWER,

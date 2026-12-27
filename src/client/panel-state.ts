@@ -68,9 +68,8 @@ interface PanelRecord {
 
 /**
  * 会话待处理交互表的最小面。
- * 0.3.0 是 uiSession.pendingInteractions(值是交互对象本身);
- * 0.2.2 是 uiSession.sessionStatus(值里再取 pendingInteraction),
- * 0.3.0 还把会话状态拆成独立服务 uiSession.sessionStatus, 三条路由都要认。
+ * 受支持宿主的 uiSession.pendingInteractions 值是交互对象本身;
+ * uiSession.sessionStatus 的条目包一层 pendingInteraction, 两条路由都可能出现, 按字段判断而不是按版本判断。
  */
 interface PendingTableLike {
   getSnapshot?: () => unknown
@@ -79,7 +78,7 @@ interface PendingTableLike {
 
 /**
  * 表项归一到交互对象。
- * 0.3.0 的待处理交互表直接存交互对象, 宿主自己才认 pendingInteraction 包一层;
+ * uiSession.pendingInteractions 直接存交互对象, uiSession.sessionStatus 条目包一层 pendingInteraction;
  * 两个形状都可能在运行时出现, 按字段判断而不是按版本判断。
  */
 function interactionOf(entry: unknown): unknown {
@@ -315,10 +314,10 @@ export function createPanelState(ctx: PanelContext): PanelState {
       : undefined
   }
   /*
-   * 三条路由按宿主版本依次尝试:
-   * - 0.3.0: uiSession.pendingInteractions, 值是交互对象本身;
-   * - 0.2.2: uiSession.sessionStatus, 值里再取 pendingInteraction;
-   * - 0.3.0 的独立服务: 服务名带点, 只能按名字从上下文取(客户端没硬注入它)。
+   * 三条路由依次尝试:
+   * - uiSession.pendingInteractions: 值是交互对象本身;
+   * - uiSession.sessionStatus: 值里再取 pendingInteraction;
+   * - 独立服务 uiSession.sessionStatus: 服务名带点, 只能按名字从上下文取(客户端没硬注入它)。
    */
   const tableOf = (): PendingTableLike | undefined => {
     const ui = readService<{ pendingInteractions?: unknown; sessionStatus?: unknown }>(ctx, 'uiSession')

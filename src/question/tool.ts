@@ -346,6 +346,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
         args.timeout ?? nestedTimeout(args.questions),
         configValue(config.timeoutSeconds) ?? DEFAULT_TIMEOUT_SECONDS,
       )
+      const stateSessionId = exec.agent?.session.id
       const infiniteEnabled = configValue(config.infiniteWait) ?? true
       /*
        * 草稿兜底总开关: 关闭时客户端既不上报草稿也不收尾卡片, 服务端就不该等宽限期,
@@ -430,12 +431,16 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
             })),
           }
         } finally {
-          clearDraft(exec.callId)
-          clearCallQuestions(exec.callId)
-          markCallSettled(exec.callId)
+          if (stateSessionId !== undefined) {
+            clearDraft(stateSessionId, exec.callId)
+            clearCallQuestions(stateSessionId, exec.callId)
+            markCallSettled(stateSessionId, exec.callId)
+          }
         }
       }
       if (exec.agent === undefined) throw new Error('timed questions require a live agent')
+      if (stateSessionId === undefined) throw new Error('timed questions require a live session')
+      const sessionId: string = stateSessionId
       /*
        * PTC 子调用的寿命受外层程序预算约束: 预算到期时 runtime 硬停程序并中止这次等待,
        * 既拿不到 pending 结果, 也留不下草稿。这里把等待收敛到外层剩余预算之内,
@@ -443,7 +448,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
        */
       const requestedTimeoutMs = timeoutSeconds * 1000
       const parentCallId = exec.rootCallId === exec.callId ? undefined : exec.rootCallId
-      const parentRemaining = parentCallId === undefined ? undefined : runBudgetRemaining(parentCallId)
+      const parentRemaining = parentCallId === undefined ? undefined : runBudgetRemaining(stateSessionId, parentCallId)
       const usableMs = parentRemaining === undefined ? undefined : parentRemaining - PTC_BUDGET_MARGIN_MS
       if (usableMs !== undefined && usableMs < PTC_MIN_WAIT_MS) {
         /*
@@ -456,11 +461,17 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
       }
       const timeoutMs = usableMs === undefined ? requestedTimeoutMs : Math.min(requestedTimeoutMs, usableMs)
       /*
+       * PTC 外层硬截止时刻独立于提问的 timeoutMs: 用户点击「无限等待」后,
+       * 提问本身的截止时间不再生效, 但外层程序预算仍会到期并硬停子调用。
+       * 冻结分支必须继续以这个时刻为最后出口, 不能只等宿主 wait。
+       */
+      const budgetDeadline = usableMs === undefined ? undefined : Date.now() + usableMs
+      /*
        * 把本轮提问的权威到期时刻登记到状态通道: 客户端在到期瞬间上报的「无限等待」
        * 要按这个时刻判定是否已经过期, 不能用客户端自报的时刻。
        */
-      registerCallDeadline(exec.callId, Date.now() + timeoutMs)
-      registerCallQuestions(exec.callId, questions.map((question) => question.id))
+      registerCallDeadline(stateSessionId, exec.callId, Date.now() + timeoutMs)
+      registerCallQuestions(stateSessionId, exec.callId, questions.map((question) => question.id))
       /*
        * 单独用一个控制器包住宿主等待: 工具结算后要把这次等待释放掉,
        * 否则宿主那边的等待会一直挂着, 用户稍后提交的答案落到无人监听的承诺上,
@@ -495,6 +506,13 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
       const expired = new Promise<{ pending: true; callId: string }>((resolve) => {
         timer = setTimeout(() => resolve({ pending: true, callId: exec.callId }), timeoutMs)
       })
+      let budgetTimer: ReturnType<typeof setTimeout> | undefined
+      let budgetExpired: Promise<'budget'> | undefined
+      if (budgetDeadline !== undefined) {
+        budgetExpired = new Promise((resolve) => {
+          budgetTimer = setTimeout(() => resolve('budget'), Math.max(0, budgetDeadline - Date.now()))
+        })
+      }
       const toAnswers = (result: { answers: ReadonlyArray<{ id: string; selected: readonly string[]; custom?: string }> }) => ({
         answers: result.answers.map((answer) => ({
           id: answer.id,
@@ -530,7 +548,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
       const loadDraft = (callId: string): Promise<Awaited<ReturnType<typeof awaitDraft>>> => {
         const cached = draftCache.get(callId)
         if (cached !== undefined) return cached
-        const created = awaitDraft(callId, DRAFT_GRACE_MS)
+        const created = awaitDraft(sessionId, callId, DRAFT_GRACE_MS)
         draftCache.set(callId, created)
         return created
       }
@@ -545,7 +563,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
         /*
          * 「无限等待」的判定要先做: 它只查状态通道, 不需要等草稿快照。
          */
-        if (checkInfinite && infiniteEnabled && isInfiniteWait(callId)) {
+        if (checkInfinite && infiniteEnabled && isInfiniteWait(sessionId, callId)) {
           /* 不结算就不会再有出口取草稿, 顺手撤掉可能残留的缓存承诺 */
           forgetDraft(callId)
           return null
@@ -586,7 +604,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
          * 这份 undefined 是"因无限等待提前返回", 不是"一次快照都没收到",
          * 留着它, 之后按超时结算的出口会复用它并误报 draftMissing, 已送达的草稿随之丢失。
          */
-        if (checkInfinite && infiniteEnabled && isInfiniteWait(callId)) {
+        if (checkInfinite && infiniteEnabled && isInfiniteWait(sessionId, callId)) {
           forgetDraft(callId)
           return null
         }
@@ -604,7 +622,7 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
          * 客户端只按题序上报草稿(它不知道题目的 id), 这里按权威题目顺序映射回 id;
          * 顺序之外的条目直接丢弃, 序号越界时给出提示, 免得把草稿挂到错的题目上却看不出问题。
          */
-        const authority = callQuestionOrder(callId)
+        const authority = callQuestionOrder(sessionId, callId)
         if (authority !== undefined && draft.some((item) => item.index >= authority.length)) {
           console.warn(
             '[question-timeout-protection] 草稿的题目序号超出本次提问的题目数, 多余的部分已丢弃',
@@ -679,6 +697,37 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
           draft: mapped,
         }
       }
+      /*
+       * 冻结后的唯一等待出口: 正常提交优先; 若存在 PTC 外层预算,
+       * 与预算到期赛跑, 预算先到就主动按 pending 结算并取回草稿。
+       */
+      const settleWhileFrozen = async () => {
+        if (budgetExpired === undefined) {
+          const settled = await wait
+          if (!('pending' in settled)) return toAnswers(settled)
+          clearInfiniteWait(stateSessionId, exec.callId)
+          forgetDraft(exec.callId)
+          return await pendingResult(exec.callId, false)
+        }
+        const outcome = await Promise.race([
+          wait.then(
+            (value) => ({ kind: 'value' as const, value }),
+            (error: unknown) => ({ kind: 'error' as const, error }),
+          ),
+          budgetExpired.then(() => ({ kind: 'budget' as const })),
+        ])
+        if (outcome.kind === 'error') throw outcome.error
+        if (outcome.kind === 'budget') {
+          /* 预算先到期: 先撤无限等待登记, 否则 awaitDraft 会因它直接返回 undefined */
+          clearInfiniteWait(stateSessionId, exec.callId)
+          forgetDraft(exec.callId)
+          return await pendingResult(exec.callId, false)
+        }
+        if (!('pending' in outcome.value)) return toAnswers(outcome.value)
+        clearInfiniteWait(stateSessionId, exec.callId)
+        forgetDraft(exec.callId)
+        return await pendingResult(exec.callId, false)
+      }
       try {
         /*
          * 第一臂必须区分两种结束: 宿主明确拒绝(CALLER_NOT_LIVE / DELEGATED_CALLER /
@@ -706,18 +755,8 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
          * 客户端已点击「无限等待」时, 状态同步通道会先登记该调用;
          * 此时不返回 pending, 继续等待用户提交, 模型工作被阻塞。
          */
-        if (infiniteEnabled && isInfiniteWait(exec.callId)) {
-          const settled = await wait
-          if (!('pending' in settled)) return toAnswers(settled)
-          /*
-           * 冻结后用户关页或刷新, 宿主释放前台等待的 claim, 定时器把这一轮结算成 pending:
-           * 已无可再等, 但通道里已送达的草稿快照必须按正常超时出口的口径取走,
-           * 否则 finally 里的 clearDraft 会把没人取的草稿删掉。
-           * 「无限等待」的登记此刻不再代表还有人在等, 先撤掉它: awaitDraft 见到这条登记
-           * 会直接返回 undefined, 不清掉就会把已送达的草稿误报成「没有快照」。
-           */
-          clearInfiniteWait(exec.callId)
-          return await pendingResult(settled.callId, false)
+        if (infiniteEnabled && isInfiniteWait(stateSessionId, exec.callId)) {
+          return await settleWhileFrozen()
         }
         /*
          * 到期时先等一小段宽限时间, 等客户端把草稿快照送上来;
@@ -752,36 +791,20 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
           return settled.value
         }
         /*
-         * 到期结果没有产出(宽限期内到达了「无限等待」): 回到宿主等待里继续等。
+         * 到期结果没有产出(宽限期内到达了「无限等待」): 回到冻结等待出口。
+         * 该出口同时等宿主提交与 PTC 外层预算到期, 预算先到也会按 pending 结算并取走草稿。
          */
-        const again = await wait
-        if (!('pending' in again)) return toAnswers(again)
-        /*
-         * 冻结后用户关页或刷新, 宿主把这一轮结算成 pending, 已无可再等:
-         * 冻结登记此刻不再代表还有人在等, 先撤掉它, 否则 awaitDraft 见到登记会直接
-         * 返回 undefined, 已送达的草稿快照就被误报成「没有快照」并在 finally 里删掉。
-         * 登记在场时缓存里的承诺也可能已经因它提前返回, 一并撤掉缓存重新取一份;
-         * 没有登记就不动缓存, 竞态里另一条臂可能正与这里共享同一个承诺。
-         */
-        /*
-         * 结算标识统一用宿主回执里的 callId: 它与本次调用的 callId 相同, 后续取草稿
-         * 与撤缓存都以它为键, 三处用同一个值才不会出现撤了登记却漏撤缓存的情况。
-         */
-        const settleId = again.callId
-        const frozen = isInfiniteWait(settleId)
-        clearInfiniteWait(settleId)
-        if (frozen) forgetDraft(settleId)
-        return await pendingResult(settleId, false)
+        return await settleWhileFrozen()
       } finally {
         /* 释放宿主那边还没结算的前台等待 */
         waitController.abort()
         /* 解绑合并信号时挂在调用方信号上的监听, 长会话里不累积 */
         linked.dispose()
-        clearInfiniteWait(exec.callId)
-        clearCallDeadline(exec.callId)
-        clearCallQuestions(exec.callId)
+        clearInfiniteWait(stateSessionId, exec.callId)
+        clearCallDeadline(stateSessionId, exec.callId)
+        clearCallQuestions(stateSessionId, exec.callId)
         /* 草稿快照随这次调用结束而失效, 不留在服务端等下一轮复用 */
-        clearDraft(exec.callId)
+        clearDraft(stateSessionId, exec.callId)
         /* 取草稿的缓存一并作废, 不再有任何出口会读它 */
         forgetDraft(exec.callId)
         /*
@@ -789,8 +812,9 @@ export function createAskUserQuestionTool(ctx: Context, config: Config) {
          * 没有它的话, 权威到期时刻已经清掉, 晚到的上报会退回客户端自报的时刻并被当成有效,
          * 结果就是界面显示「已暂停」而模型已经拿到超时结果。
          */
-        markCallSettled(exec.callId)
+        markCallSettled(stateSessionId, exec.callId)
         if (timer !== undefined) clearTimeout(timer)
+        if (budgetTimer !== undefined) clearTimeout(budgetTimer)
       }
     },
   })

@@ -52,6 +52,7 @@ import {
   CUSTOM_STATE_STORAGE_KEY,
   MAX_CUSTOM_STATE_CALLS,
   HOST_HELD_PATTERNS,
+  HOST_AUTO_REJECT_PATTERNS,
   HOST_WAIT_PATTERNS,
   CALL_STATE_TTL_MS,
   MAX_CLIENT_CALL_STATES,
@@ -178,6 +179,12 @@ interface CardIdentity {
   sessionId: string
   callId: string
 }
+
+/* 会话与调用组成的状态键: 宿主允许不同会话复用同一 callId, 裸 callId 会串线 */
+const callKey = (sessionId: string, callId: string): string => sessionId + '\n' + callId
+
+/* 未绑定会话的工具行兜底: 只用于无法从容器取到 sessionId 的极端情况 */
+const UNKNOWN_SESSION = '\u0000unknown'
 
 /** 卡片里当前的作答内容 */
 /** 单题的草稿内容 */
@@ -902,6 +909,7 @@ async function reportInfiniteWait(
    * 否则服务端继续把这轮当成有人在等, 工具到期不返回, 界面却已经交还宿主。
    */
   const body = {
+    sessionId: identity.sessionId,
     callId: identity.callId,
     infinite,
     ...(deadline === undefined ? {} : { deadline }),
@@ -918,7 +926,7 @@ async function reportInfiniteWait(
  * 因此这里按顺序上报, 由工具侧把顺序对应回自己的题目 id。
  */
 async function reportDraftSnapshot(identity: CardIdentity, answers: unknown): Promise<StateReply> {
-  return postStateWithToken({ callId: identity.callId, answers })
+  return postStateWithToken({ sessionId: identity.sessionId, callId: identity.callId, answers })
 }
 
 /*
@@ -956,12 +964,13 @@ export function installQuestionTimeoutAdapter(
   const releaseStyle = ensureStyle()
   enhancementUsers += 1
 
+  /* 以下 per-call 表一律以 callKey(sessionId, callId) 为键, 禁止跨会话共用裸 callId */
   /* 已处理过超时流程的调用 */
   const handled = new Set<string>()
   /* 已超时的调用, 卡片一律撤座收起 */
   const timedOut = new Set<string>()
   /*
-   * 结算那一刻生效的作答模式, 按 callId 记:
+   * 结算那一刻生效的作答模式, 按复合键记:
    * 运行中改配置只影响之后的提问, 已按 allow 结算的问答不会因为切到 block 就被当场锁死,
    * 用户正在补答的内容也不会随卡片一起消失。
    */
@@ -972,13 +981,13 @@ export function installQuestionTimeoutAdapter(
   const syncUnavailable = new Set<string>()
   /* 点击「无限等待」后冻结的剩余毫秒 */
   const paused = new Map<string, number>()
-  /* 每个调用的截止时间, 按 callId 记, 卡片重渲染后延续 */
+  /* 每个调用的截止时间, 按复合键记, 卡片重渲染后延续 */
   const deadlines = new Map<string, number>()
   /* 草稿通道连续上报失败的调用: 草稿送不到模型, 就不能收走卡片 */
   const draftSyncFailed = new Set<string>()
   /* 各调用草稿上报的连续失败次数 */
   const draftSyncFailures = new Map<string, number>()
-  /* 超时草稿(内存), 键为 callId */
+  /* 超时草稿(内存), 键为复合键 */
   const drafts = new Map<string, StoredDraft>()
   /* 每个调用最近一次的分题草稿, 卡片重渲染后仍可用 */
   const lastDrafts = new Map<string, DraftItem[]>()
@@ -998,8 +1007,8 @@ export function installQuestionTimeoutAdapter(
   /* 投影里的题目原文: 宿主回传的 selected 用原文, 卡片无障碍标签用去掉推荐后缀的显示文案 */
   const projectedQuestions = new Map<string, ReadonlyArray<QuestionMeta>>()
   /*
-   * 用户实际点过选项的题目页码(键为 callId)。
-   * 宿主 0.2.2 会在卡片打开时预选推荐项, 没点过选项就把 aria-checked 当成用户草稿,
+   * 用户实际点过选项的题目页码(键为复合键)。
+   * 宿主会在卡片打开时预选推荐项, 没点过选项就把 aria-checked 当成用户草稿,
    * 会把用户没有触碰的推荐项交给模型; 只有确实点过选项的题目才读取选中态。
    */
   const optionInteractions = new Map<string, Set<number>>()
@@ -1036,21 +1045,15 @@ export function installQuestionTimeoutAdapter(
   const draftTooLargeAt = new Map<string, number>()
 
   /*
-   * 每个 callId 属于哪个会话。
-   * 状态表是跨会话共享的, 而投影订阅是按会话逐个触发的,
-   * 回收时必须知道某条登记归谁, 否则一个会话的更新会清掉另一个会话的状态。
-   */
-  const callSessions = new Map<string, string>()
-
-  /*
    * 读取当前卡片这一题的用户选中项: 没点过选项时只去掉宿主预选的推荐项,
    * 刷新后宿主从本地草稿恢复的真实选择仍保留。
    */
-  const readLiveSelected = (card: HTMLElement, callId: string): string[] => {
+  const readLiveSelected = (card: HTMLElement, identity: CardIdentity): string[] => {
+    const key = callKey(identity.sessionId, identity.callId)
     const index = readProgress(card)?.index ?? 0
-    const question = projectedQuestions.get(callId)?.[index]
+    const question = projectedQuestions.get(key)?.[index]
     const selected = readSelected(card, question)
-    if (optionInteractions.get(callId)?.has(index) === true) return selected
+    if (optionInteractions.get(key)?.has(index) === true) return selected
     return dropPreselected(selected, question)
   }
 
@@ -1058,14 +1061,15 @@ export function installQuestionTimeoutAdapter(
    * 宿主持久化的草稿同样要过一遍交互门: 用户在卡片里打字或点「慢慢回答」时,
    * 宿主会把当前选中态(含它预选的推荐项)一起落盘, 没点过选项的题目只保留自由文本。
    */
-  const gateDraftSelections = (items: DraftItem[] | undefined, callId: string): DraftItem[] | undefined => {
+  const gateDraftSelections = (items: DraftItem[] | undefined, identity: CardIdentity): DraftItem[] | undefined => {
     if (items === undefined) return undefined
-    const touched = optionInteractions.get(callId)
+    const key = callKey(identity.sessionId, identity.callId)
+    const touched = optionInteractions.get(key)
     return items.map((item, index) =>
       touched?.has(index) === true
         ? item
         : {
-            selected: dropPreselected(item.selected, projectedQuestions.get(callId)?.[index]),
+            selected: dropPreselected(item.selected, projectedQuestions.get(key)?.[index]),
             custom: item.custom,
             skipped: item.skipped,
           },
@@ -1073,65 +1077,69 @@ export function installQuestionTimeoutAdapter(
   }
 
   /* 记下用户在这一题输入过的自定义内容(与是否选中它无关) */
-  const rememberTypedCustom = (callId: string, index: number, text: string): void => {
-    let entries = typedCustom.get(callId)
+  const rememberTypedCustom = (key: string, index: number, text: string): void => {
+    let entries = typedCustom.get(key)
     if (text === '') {
       if (entries === undefined) return
       entries.delete(index)
-      if (entries.size === 0) typedCustom.delete(callId)
+      if (entries.size === 0) typedCustom.delete(key)
       saveCustomState()
       return
     }
     if (entries === undefined) {
       entries = new Map<number, string>()
-      typedCustom.set(callId, entries)
+      typedCustom.set(key, entries)
     }
     entries.set(index, text)
     saveCustomState()
   }
 
   /* 取某一题保留的自定义内容 */
-  const typedCustomAt = (callId: string, index: number): string | undefined =>
-    typedCustom.get(callId)?.get(index)
+  const typedCustomAt = (key: string, index: number): string | undefined =>
+    typedCustom.get(key)?.get(index)
 
   /* 设置这一题是否选中自定义回答 */
-  const setCustomChoice = (callId: string, index: number, custom: boolean): void => {
-    let entries = customChoice.get(callId)
+  const setCustomChoice = (key: string, index: number, custom: boolean): void => {
+    let entries = customChoice.get(key)
     if (entries === undefined) {
       entries = new Map<number, boolean>()
-      customChoice.set(callId, entries)
+      customChoice.set(key, entries)
     }
     entries.set(index, custom)
     saveCustomState()
   }
 
   /* 调用结束时丢弃该调用的自定义选择状态 */
-  const clearCustomState = (callId: string): void => {
-    typedCustom.delete(callId)
-    customChoice.delete(callId)
+  const clearCustomState = (key: string): void => {
+    typedCustom.delete(key)
+    customChoice.delete(key)
     saveCustomState()
   }
 
   /*
    * 自定义回答的"输入内容 + 是否选中"落到 localStorage:
    * 只存内存的话刷新后输入过的内容与"选中自定义但还没写"的意图都会丢,
-   * 界面会退回宿主预选的推荐项。按 callId 存, 最多保留 64 个调用。
+   * 界面会退回宿主预选的推荐项。按复合键存, 最多保留 64 个调用; 旧版裸 callId 条目忽略。
    */
   const loadCustomState = (): void => {
     try {
       const raw = window.localStorage.getItem(CUSTOM_STATE_STORAGE_KEY)
       if (raw === null) return
-      const parsed = JSON.parse(raw) as Record<string, { text?: Record<string, string>; choice?: Record<string, boolean> }>
+      const parsed = JSON.parse(raw) as Record<string, { text?: Record<string, string>; choice?: Record<string, boolean>; session?: string; call?: string }>
       if (parsed === null || typeof parsed !== 'object') return
-      for (const [callId, entry] of Object.entries(parsed)) {
+      for (const [storedKey, entry] of Object.entries(parsed)) {
         if (entry === null || typeof entry !== 'object') continue
+        /* 新格式显式记下会话与调用, 旧版裸 callId 条目没有会话信息, 一律忽略 */
+        if (typeof entry.session !== 'string' || typeof entry.call !== 'string') continue
+        const key = callKey(entry.session, entry.call)
+        if (storedKey !== key) continue
         if (entry.text !== undefined && entry.text !== null) {
           const map = new Map<number, string>()
           for (const [key, value] of Object.entries(entry.text)) {
             const index = Number(key)
             if (Number.isInteger(index) && index >= 0 && typeof value === 'string' && value !== '') map.set(index, value)
           }
-          if (map.size > 0) typedCustom.set(callId, map)
+          if (map.size > 0) typedCustom.set(key, map)
         }
         if (entry.choice !== undefined && entry.choice !== null) {
           const map = new Map<number, boolean>()
@@ -1139,7 +1147,7 @@ export function installQuestionTimeoutAdapter(
             const index = Number(key)
             if (Number.isInteger(index) && index >= 0 && typeof value === 'boolean') map.set(index, value)
           }
-          if (map.size > 0) customChoice.set(callId, map)
+          if (map.size > 0) customChoice.set(key, map)
         }
       }
     } catch {
@@ -1149,17 +1157,19 @@ export function installQuestionTimeoutAdapter(
 
   const saveCustomState = (): void => {
     try {
-      const out: Record<string, { text: Record<string, string>; choice: Record<string, boolean> }> = {}
+      const out: Record<string, { session: string; call: string; text: Record<string, string>; choice: Record<string, boolean> }> = {}
       const ids = new Set<string>([...typedCustom.keys(), ...customChoice.keys()])
       let kept = 0
-      for (const callId of ids) {
+      for (const key of ids) {
         if (kept >= MAX_CUSTOM_STATE_CALLS) break
+        const split = key.indexOf('\n')
+        if (split < 0) continue
         kept += 1
         const text: Record<string, string> = {}
-        for (const [index, value] of typedCustom.get(callId) ?? []) text[String(index)] = value
+        for (const [index, value] of typedCustom.get(key) ?? []) text[String(index)] = value
         const choice: Record<string, boolean> = {}
-        for (const [index, value] of customChoice.get(callId) ?? []) choice[String(index)] = value
-        out[callId] = { text, choice }
+        for (const [index, value] of customChoice.get(key) ?? []) choice[String(index)] = value
+        out[key] = { session: key.slice(0, split), call: key.slice(split + 1), text, choice }
       }
       window.localStorage.setItem(CUSTOM_STATE_STORAGE_KEY, JSON.stringify(out))
     } catch {
@@ -1175,11 +1185,11 @@ export function installQuestionTimeoutAdapter(
    * 一个预设选项都没选中、但输入框里有内容, 才算自定义。推断态与用户点过按钮的
    * 显式态在界面上表现一致, 区别只在点击语义(见自定义按钮分支)。
    */
-  const resolveCustomChoice = (callId: string, index: number, card?: HTMLElement): 'custom' | 'option' => {
-    const explicit = customChoice.get(callId)?.get(index)
+  const resolveCustomChoice = (key: string, index: number, card?: HTMLElement): 'custom' | 'option' => {
+    const explicit = customChoice.get(key)?.get(index)
     if (explicit !== undefined) return explicit ? 'custom' : 'option'
     if (card === undefined) return 'option'
-    const question = projectedQuestions.get(callId)?.[index]
+    const question = projectedQuestions.get(key)?.[index]
     const selected = readSelected(card, question)
     const custom = readCustom(card)
     return selected.length === 0 && custom.trim() !== '' ? 'custom' : 'option'
@@ -1190,12 +1200,12 @@ export function installQuestionTimeoutAdapter(
    * 选中自定义时 selected 必须为空且带上内容; 选中预设项时 custom 必须为空。
    * 这样宿主持久化草稿里残留的自定义内容不会在选中预设项时继续算数。
    */
-  const applyCustomChoice = (items: DraftItem[], callId: string): DraftItem[] => {
-    const choices = customChoice.get(callId)
-    const typed = typedCustom.get(callId)
+  const applyCustomChoice = (items: DraftItem[], key: string): DraftItem[] => {
+    const choices = customChoice.get(key)
+    const typed = typedCustom.get(key)
     if (choices === undefined && typed === undefined) return items
     return items.map((item, index) => {
-      const question = projectedQuestions.get(callId)?.[index]
+      const question = projectedQuestions.get(key)?.[index]
       /* 多选题里自定义与选项可以并存, 保持宿主口径 */
       if (question?.multiSelect === true) return item
       const explicit = choices?.get(index)
@@ -1287,13 +1297,13 @@ export function installQuestionTimeoutAdapter(
       && card.querySelector('[role="radiogroup"]') !== null
       && card.querySelector(CUSTOM_ROW_SELECTOR) instanceof HTMLElement
       /* 已交还宿主的卡片由宿主原版路径接管, 不再挂插件控件 */
-      && !passive.has(identity.callId)
+      && !passive.has(callKey(identity.sessionId, identity.callId))
       /*
        * 已超时的卡片一律不挂: allow 模式不锁卡, 用户重开的卡片会照常通过活性判据,
        * 而扫描与事件两条链路都会走到这里, 只在扫描侧加门会让按钮闪进闪出,
        * 点中它还会改写宿主输入框。
        */
-      && !timedOut.has(identity.callId)
+      && !timedOut.has(callKey(identity.sessionId, identity.callId))
       /* 只读/已结算卡片: 宿主把输入框全部禁用, 没有可作答的地方 */
       && !isReadOnlyCard(card)
     if (!usable) {
@@ -1326,13 +1336,14 @@ export function installQuestionTimeoutAdapter(
       if (marker instanceof HTMLElement) marker.classList.add(HIDDEN_CONTROL_CLASS)
     }
     const index = readProgress(card)?.index ?? 0
-    const mode = resolveCustomChoice(identity.callId, index, card)
+    const key = callKey(identity.sessionId, identity.callId)
+    const mode = resolveCustomChoice(key, index, card)
     radio.setAttribute('aria-checked', mode === 'custom' ? 'true' : 'false')
     const label = pick(CUSTOM_RADIO_LABEL_ZH, CUSTOM_RADIO_LABEL_EN)
     if (radio.title !== label) radio.title = label
     if (radio.getAttribute('aria-label') !== label) radio.setAttribute('aria-label', label)
     card.classList.toggle(CUSTOM_CHOICE_CLASS, mode === 'custom')
-    const typed = typedCustomAt(identity.callId, index)
+    const typed = typedCustomAt(key, index)
     const showHint = mode === 'option' && typed !== undefined && typed.trim() !== ''
     let hint: HTMLButtonElement | null = null
     const sibling = row.nextElementSibling
@@ -1355,23 +1366,12 @@ export function installQuestionTimeoutAdapter(
     if (hint.title !== customText) hint.title = customText
   }
 
-  /* 记下调用归属的会话 */
+  /* 记下复合键最近一次被投影或界面看到的时间 */
   const rememberCallSession = (identity: CardIdentity): void => {
-    callTouchedAt.set(identity.callId, Date.now())
-    if (callSessions.get(identity.callId) === identity.sessionId) return
-    callSessions.set(identity.callId, identity.sessionId)
-    while (callSessions.size > MAX_SESSION_SUBSCRIPTIONS * 64) {
-      const oldest = callSessions.keys().next()
-      if (oldest.done) break
-      callSessions.delete(oldest.value)
-    }
+    callTouchedAt.set(callKey(identity.sessionId, identity.callId), Date.now())
   }
 
-  /* 取调用归属的会话: 优先会话登记, 其次看草稿快照里记的会话 */
-  const callSessionOf = (callId: string): string | undefined =>
-    callSessions.get(callId) ?? drafts.get(callId)?.sessionId
-
-  /* 所有登记过状态的 callId, 供结算后统一回收 */
+  /* 所有登记过状态的复合键, 供结算后统一回收 */
   const knownCallIds = (): string[] => {
     const ids = new Set<string>()
     for (const id of handled) ids.add(id)
@@ -1415,7 +1415,6 @@ export function installQuestionTimeoutAdapter(
      * 按它回收会把正在压制的记录一起删掉, 卡片随即被宿主重新发布并弹开。
      * 收起记录由 panel-state 自己按卡片消失(closed)与 TTL, 容量上限回收。
      */
-    callSessions.delete(callId)
     autoInfiniteAttempted.delete(callId)
     handled.delete(callId)
     timedOut.delete(callId)
@@ -1512,7 +1511,7 @@ export function installQuestionTimeoutAdapter(
   const keepsLateAnswer = (): boolean => allowsLateAnswer(options().lateAnswer)
 
   /* 单个调用结算时生效的作答模式; 尚未结算的调用按当前配置 */
-  const keepsLateAnswerFor = (callId: string): boolean => settledModes.get(callId) ?? keepsLateAnswer()
+  const keepsLateAnswerFor = (key: string): boolean => settledModes.get(key) ?? keepsLateAnswer()
 
   /*
    * 把卡片增强开关同步成 documentElement 上的类名: 单选选中底色等静态样式按它门控,
@@ -1771,7 +1770,11 @@ export function installQuestionTimeoutAdapter(
   /* 隐藏宿主自带的倒计时与等待状态文本, 由插件自绘 */
   const hideHostWaitStatus = (card: HTMLElement): void => {
     for (const element of Array.from(card.querySelectorAll(WAIT_STATUS_SELECTOR))) {
-      if (element instanceof HTMLElement) element.classList.add(HIDDEN_CONTROL_CLASS)
+      if (!(element instanceof HTMLElement)) continue
+      /* 自动拒绝是宿主施加的阻塞截止时间, 与插件自绘倒计时并存时也必须保持可见 */
+      const text = (element.textContent ?? '').trim()
+      if (HOST_AUTO_REJECT_PATTERNS.some((pattern) => pattern.test(text))) continue
+      element.classList.add(HIDDEN_CONTROL_CLASS)
     }
   }
 
@@ -1820,9 +1823,9 @@ export function installQuestionTimeoutAdapter(
   const restoredCards = new WeakMap<HTMLElement, string>()
   const restoreCardOnce = (card: HTMLElement, key: string, extra = ''): void => {
     const identity = parseCardKey(card.getAttribute('data-question-key'))
-    const callId = identity?.callId
-    const state = (callId !== undefined && timedOut.has(callId) ? 't' : '')
-      + (callId !== undefined && passive.has(callId) ? 'p' : '')
+    const stateKey = identity === undefined ? undefined : callKey(identity.sessionId, identity.callId)
+    const state = (stateKey !== undefined && timedOut.has(stateKey) ? 't' : '')
+      + (stateKey !== undefined && passive.has(stateKey) ? 'p' : '')
     const signature = key + ':' + state + ':' + extra
     if (restoredCards.get(card) === signature) return
     restoreCard(card)
@@ -1852,6 +1855,7 @@ function hideHostWaitText(root: HTMLElement): void {
      * 这轮调用的登记就会被当成"很久没出现"的残留清掉, 卡片随后被重新装饰。
      */
     rememberCallSession(identity)
+    const key = callKey(identity.sessionId, identity.callId)
     /*
      * 界面语言不是中文或英文时不挂任何装饰: 宿主控件的识别标签只有中英两套,
      * 读不到倒计时就登记不了截止时间, 倒计时与「无限等待」只会以英文出现却不起作用,
@@ -1867,15 +1871,15 @@ function hideHostWaitText(root: HTMLElement): void {
       return
     }
     /* 已交还宿主的调用不挂装饰, 卡片保持宿主原样 */
-    if (passive.has(identity.callId)) return
+    if (passive.has(key)) return
     /*
      * allow 模式下已超时的卡片不再挂任何装饰: 倒计时与「无限等待」都已失效,
      * 继续走下面的装饰分支会把宿主的「已继续工作, 仍可回答」与收起控件一并藏掉,
      * 用户重开的卡片也就不能作答了。
      */
-    if (timedOut.has(identity.callId) && keepsLateAnswerFor(identity.callId)) return
+    if (timedOut.has(key) && keepsLateAnswerFor(key)) return
     /* 首次读到的剩余时长记为插件自己的截止时间 */
-    if (!deadlines.has(identity.callId) && !paused.has(identity.callId)) {
+    if (!deadlines.has(key) && !paused.has(key)) {
       for (const element of Array.from(card.querySelectorAll(WAIT_STATUS_SELECTOR))) {
         if (!(element instanceof HTMLElement)) continue
         const statusText = element.textContent?.trim() ?? ''
@@ -1888,13 +1892,12 @@ function hideHostWaitText(root: HTMLElement): void {
         if (PAUSED_TEXT_PATTERNS.some((pattern) => pattern.test(statusText))) break
         const total = parseRemainingSeconds(statusText)
         if (total === undefined) continue
-        deadlines.set(identity.callId, Date.now() + total * 1000)
+        deadlines.set(key, Date.now() + total * 1000)
         break
       }
     }
-    const key = QUESTION_CARD_KEY_PREFIX + identity.sessionId + ':' + identity.callId
-    const frozen = paused.get(identity.callId)
-    const deadline = deadlines.get(identity.callId)
+    const frozen = paused.get(key)
+    const deadline = deadlines.get(key)
     /*
      * 插件自己的截止时间已过: 不再渲染「0秒后超时」与警示闪烁,
      * 也不再给一个上报后必然回 expired 的「无限等待」按钮。
@@ -1923,12 +1926,12 @@ function hideHostWaitText(root: HTMLElement): void {
       && deadline !== undefined
       && frozen === undefined
       && options().infiniteWait
-      && !timedOut.has(identity.callId)
-      && !syncUnavailable.has(identity.callId)
-      && !draftSyncFailed.has(identity.callId)
-      && !autoInfiniteAttempted.has(identity.callId)
+      && !timedOut.has(key)
+      && !syncUnavailable.has(key)
+      && !draftSyncFailed.has(key)
+      && !autoInfiniteAttempted.has(key)
     ) {
-      autoInfiniteAttempted.add(identity.callId)
+      autoInfiniteAttempted.add(key)
       pauseCountdown(card, identity)
       return
     }
@@ -1937,7 +1940,7 @@ function hideHostWaitText(root: HTMLElement): void {
      * 否则卡片在这段空窗里既没有超时提示也不能收起。这里撤掉插件装饰并还原宿主原样,
      * 由宿主自己的等待状态接管, 结算回执到达后由 panel-state 撤座收起。
      */
-    if (expired && !timedOut.has(identity.callId)) {
+    if (expired && !timedOut.has(key)) {
       restoreCardOnce(card, key, 'expired')
       return
     }
@@ -1968,28 +1971,28 @@ function hideHostWaitText(root: HTMLElement): void {
       let remainingMs: number | undefined
       if (frozen !== undefined) remainingMs = frozen
       else if (deadline !== undefined) remainingMs = Math.max(0, deadline - Date.now())
-      if (draftSyncFailed.has(identity.callId)) {
+      if (draftSyncFailed.has(key)) {
         /* 草稿送不到模型时给出可见提示, 用户才知道内容不会被带走 */
         const text = pick(DRAFT_SYNC_FAILED_TEXT_ZH, DRAFT_SYNC_FAILED_TEXT_EN)
         if (countdown.textContent !== text) countdown.textContent = text
         countdown.classList.remove(HIDDEN_CONTROL_CLASS, COUNTDOWN_PAUSED_CLASS)
         /* 到期但仍未结算(timedOut)时故障提示仍要可见, 只是不再附加闪烁警示类 */
         countdown.classList.toggle(COUNTDOWN_WARNING_CLASS, !expired)
-      } else if (draftTooLarge.has(identity.callId)) {
+      } else if (draftTooLarge.has(key)) {
         /* 内容过大与通道故障是两件事, 提示也不同, 用户才知道该删减 */
         const text = pick(DRAFT_TOO_LARGE_TEXT_ZH, DRAFT_TOO_LARGE_TEXT_EN)
         if (countdown.textContent !== text) countdown.textContent = text
         countdown.classList.remove(HIDDEN_CONTROL_CLASS, COUNTDOWN_PAUSED_CLASS)
         /* 到期但仍未结算(timedOut)时故障提示仍要可见, 只是不再附加闪烁警示类 */
         countdown.classList.toggle(COUNTDOWN_WARNING_CLASS, !expired)
-      } else if (syncUnavailable.has(identity.callId)) {
+      } else if (syncUnavailable.has(key)) {
         /* 通道不可达时倒计时位置显示不可用提示, 不给人「已经无限等待」的错觉 */
         const text = pick(SYNC_UNAVAILABLE_TEXT_ZH, SYNC_UNAVAILABLE_TEXT_EN)
         if (countdown.textContent !== text) countdown.textContent = text
         countdown.classList.remove(HIDDEN_CONTROL_CLASS, COUNTDOWN_PAUSED_CLASS)
         /* 到期但仍未结算(timedOut)时故障提示仍要可见, 只是不再附加闪烁警示类 */
         countdown.classList.toggle(COUNTDOWN_WARNING_CLASS, !expired)
-      } else if (remainingMs === undefined || timedOut.has(identity.callId) || expired) {
+      } else if (remainingMs === undefined || timedOut.has(key) || expired) {
         countdown.textContent = ''
         countdown.classList.add(HIDDEN_CONTROL_CLASS)
         countdown.classList.remove(COUNTDOWN_WARNING_CLASS, COUNTDOWN_PAUSED_CLASS)
@@ -2014,11 +2017,11 @@ function hideHostWaitText(root: HTMLElement): void {
        */
       const hidden =
         !options().infiniteWait ||
-        timedOut.has(identity.callId) ||
+        timedOut.has(key) ||
         expired ||
         frozen !== undefined ||
-        syncUnavailable.has(identity.callId) ||
-        draftSyncFailed.has(identity.callId)
+        syncUnavailable.has(key) ||
+        draftSyncFailed.has(key)
       button.classList.toggle(HIDDEN_CONTROL_CLASS, hidden)
       const label = pick(INFINITE_WAIT_LABEL_ZH, INFINITE_WAIT_LABEL_EN)
       if (button.textContent !== label) button.textContent = label
@@ -2060,11 +2063,12 @@ function hideHostWaitText(root: HTMLElement): void {
 
   /* 点击「无限等待」: 冻结本次问答的倒计时, 直到用户提交为止 */
   const pauseCountdown = (card: HTMLElement, identity: CardIdentity): void => {
-    if (paused.has(identity.callId)) return
-    const deadline = deadlines.get(identity.callId)
-    paused.set(identity.callId, deadline === undefined ? 0 : Math.max(0, deadline - Date.now()))
+    const key = callKey(identity.sessionId, identity.callId)
+    if (paused.has(key)) return
+    const deadline = deadlines.get(key)
+    paused.set(key, deadline === undefined ? 0 : Math.max(0, deadline - Date.now()))
     decorateCard(card, identity)
-    void reportInfiniteWait(identity, deadlines.get(identity.callId)).then((reply) => {
+    void reportInfiniteWait(identity, deadlines.get(key)).then((reply) => {
       if (disposed) return
       /*
        * 只有服务端确实登记了「无限等待」才停宿主自己的定时器:
@@ -2072,7 +2076,7 @@ function hideHostWaitText(root: HTMLElement): void {
        */
       if (reply.ok) {
         /* 回调到达时卡片可能已经超时收起, 不再对已结算的卡片写宿主草稿 */
-        if (timedOut.has(identity.callId)) return
+        if (timedOut.has(key)) return
         /*
          * 宿主没有可用的暂停控件时, 它自己的定时器不会停: 界面显示「已暂停」,
          * 宿主却可能先结算成超时, 模型拿到的仍是超时结果, 两边结论对不上。
@@ -2080,8 +2084,8 @@ function hideHostWaitText(root: HTMLElement): void {
          */
         /* 点到了控件, 或宿主本来就已经停表, 两种都说明宿主不会再先结算 */
         if (clickHostTakeTime(identity) !== 'missing') return
-        paused.delete(identity.callId)
-        syncUnavailable.add(identity.callId)
+        paused.delete(key)
+        syncUnavailable.add(key)
         /*
          * 除了撤掉本地冻结, 还要把登记从服务端撤销: 只撤本地的话服务端仍以为有人在等,
          * 工具到期会继续阻塞, 而界面已经显示「无法无限等待」并把这一轮交还宿主。
@@ -2099,18 +2103,18 @@ function hideHostWaitText(root: HTMLElement): void {
          * 上报到达时这一轮提问已经过了截止时刻, 工具多半已经按超时结算:
          * 这时不能继续冻结界面, 否则用户看到的是"已暂停", 模型那边却是超时结果。
          */
-        paused.delete(identity.callId)
+        paused.delete(key)
         console.warn('[question-timeout-protection] 「无限等待」上报时提问已到期, 保持超时结果')
         const current = findCard(identity)
         if (current !== undefined) decorateCard(current, identity)
         return
       }
-      if (reply.reason === 'bad-call-id') {
-        /* 调用标识不合规时「无限等待」永远登记不上: 撤回冻结, 但不判成通道故障 */
-        paused.delete(identity.callId)
-        if (!badCallIdWarned.has(identity.callId)) {
-          badCallIdWarned.add(identity.callId)
-          console.warn('[question-timeout-protection] 调用标识不符合通道格式, 「无限等待」无法登记')
+      if (reply.reason === 'bad-call-id' || reply.reason === 'bad-session-id') {
+        /* 调用或会话标识不合规时「无限等待」永远登记不上: 撤回冻结, 但不判成通道故障 */
+        paused.delete(key)
+        if (!badCallIdWarned.has(key)) {
+          badCallIdWarned.add(key)
+          console.warn('[question-timeout-protection] 调用或会话标识不符合通道格式, 「无限等待」无法登记')
         }
         const badIdCard = findCard(identity)
         if (badIdCard !== undefined) decorateCard(badIdCard, identity)
@@ -2120,8 +2124,8 @@ function hideHostWaitText(root: HTMLElement): void {
        * 通道不可达(没有网页客户端, 令牌取不到, 或请求被拒)时无限等待根本无法生效,
        * 这里撤回冻结、把该调用交还宿主, 并在倒计时位置给出可见提示, 避免到期仍提交草稿。
        */
-      paused.delete(identity.callId)
-      syncUnavailable.add(identity.callId)
+      paused.delete(key)
+      syncUnavailable.add(key)
       console.warn('[question-timeout-protection] 「无限等待」状态上报失败, 本次问答改由宿主原版处理')
       const current = findCard(identity)
       if (current !== undefined) decorateCard(current, identity)
@@ -2238,12 +2242,19 @@ function hideHostWaitText(root: HTMLElement): void {
     document.addEventListener('pointerdown', onPanelPointerDown, true)
   }
 
-  /* 从工具调用行向上取 callId */
-  const resolveCallId = (row: HTMLElement): string | undefined => {
+  /* 从工具调用行向上取会话与调用标识: 优先所在会话容器, 容器缺失时退回草稿快照里的会话 */
+  const resolveIdentity = (row: HTMLElement): CardIdentity | undefined => {
     const host = row.closest(TOOL_CALL_ID_SELECTOR)
     if (!(host instanceof HTMLElement)) return undefined
-    const value = host.getAttribute(TOOL_CALL_ID_ATTRIBUTE)
-    return value === null || value === '' ? undefined : value
+    const callId = host.getAttribute(TOOL_CALL_ID_ATTRIBUTE)
+    if (callId === null || callId === '') return undefined
+    const container = row.closest(SESSION_CONTAINER_SELECTOR)
+    const containerSession = container instanceof HTMLElement ? container.getAttribute('data-conversation-session') : null
+    if (containerSession !== null && containerSession !== '') return { sessionId: containerSession, callId }
+    for (const [key, draft] of drafts) {
+      if (draft.callId === callId && key === callKey(draft.sessionId, draft.callId)) return { sessionId: draft.sessionId, callId }
+    }
+    return { sessionId: UNKNOWN_SESSION, callId }
   }
 
   /* 在提问工具调用行确保「提问标识气泡」存在 */
@@ -2325,22 +2336,17 @@ function hideHostWaitText(root: HTMLElement): void {
    * 也没有「已继续工作」的晚回复; 用户在卡片里填的内容只存在这份实时副本里,
    * 不搬到气泡上就等于当场丢掉。
    */
-  const promoteInterruptedDraft = (row: HTMLElement, callId: string): void => {
-    if (timedOut.has(callId) || passive.has(callId)) return
-    const items = lastDrafts.get(callId)
+  const promoteInterruptedDraft = (row: HTMLElement, identity: CardIdentity): void => {
+    const key = callKey(identity.sessionId, identity.callId)
+    if (timedOut.has(key) || passive.has(key)) return
+    const items = lastDrafts.get(key)
     if (items === undefined || !items.some(hasItemContent)) return
-    if (!drafts.has(callId)) {
-      const container = row.closest(SESSION_CONTAINER_SELECTOR)
-      const sessionId =
-        container instanceof HTMLElement
-          ? container.getAttribute('data-conversation-session') ?? undefined
-          : callSessionOf(callId)
-      if (sessionId === undefined || sessionId === '') return
+    if (!drafts.has(key)) {
       /* 投影里没有这一行时题目元信息为空, 面板按草稿条目逐条展示 */
-      drafts.set(callId, { sessionId, callId, questions: projectedQuestions.get(callId) ?? [], items })
+      drafts.set(key, { sessionId: identity.sessionId, callId: identity.callId, questions: projectedQuestions.get(key) ?? [], items })
       pruneDrafts()
     }
-    interrupted.add(callId)
+    interrupted.add(key)
   }
 
   /*
@@ -2350,23 +2356,24 @@ function hideHostWaitText(root: HTMLElement): void {
    * 未超时且正常作答的行则由宿主的问答卡片本身承接, 不额外提供重新打开的入口。
    */
   const decorateRow = (row: HTMLElement): void => {
-    const callId = resolveCallId(row)
-    if (callId === undefined) return
+    const identity = resolveIdentity(row)
+    if (identity === undefined) return
+    const key = callKey(identity.sessionId, identity.callId)
     /* 提问已被中断(工具行停在失败态)时, 先把实时草稿搬成只读气泡快照 */
-    if (failedRowState(row)) promoteInterruptedDraft(row, callId)
+    if (failedRowState(row)) promoteInterruptedDraft(row, identity)
     /*
      * allow 模式: 超时行的宿主入口与等待文案必须保持可见, 用户才有地方补交答复。
      * 被中断(PTC 外层预算)的行不属于宿主的 continued 行, 仍按原样收起入口。
      */
-    const allowLate = keepsLateAnswerFor(callId)
-    const keepHostEntry = !interrupted.has(callId) && (!timedOut.has(callId) || allowLate)
+    const allowLate = keepsLateAnswerFor(key)
+    const keepHostEntry = !interrupted.has(key) && (!timedOut.has(key) || allowLate)
     /*
      * 普通历史行(没有草稿, 未超时, 未交还)装饰一次后每轮跳过:
      * 它们只需要一个隐藏的气泡按钮, 长会话里这类行占绝大多数。
      * 接管过的行每轮照旧重跑, 宿主重渲染把隐藏类清掉时还会重新藏回去。
      * 气泡节点被宿主移除时指纹不匹配, 会重新创建。
      */
-    const plain = !timedOut.has(callId) && !passive.has(callId) && !interrupted.has(callId) && !drafts.has(callId)
+    const plain = !timedOut.has(key) && !passive.has(key) && !interrupted.has(key) && !drafts.has(key)
     const bubblePresent = row.querySelector('button.' + BUBBLE_BUTTON_CLASS) !== null
     /*
      * 指纹必须带上超时与交还状态: 结算后这两个状态会从有到无,
@@ -2374,11 +2381,11 @@ function hideHostWaitText(root: HTMLElement): void {
      * 宿主的「回答」入口就再也恢复不回来。
      */
     const signature =
-      callId
+      key
       + (bubblePresent ? '1' : '0')
-      + (timedOut.has(callId) ? 'T' : '-')
-      + (passive.has(callId) ? 'P' : '-')
-      + (interrupted.has(callId) ? 'I' : '-')
+      + (timedOut.has(key) ? 'T' : '-')
+      + (passive.has(key) ? 'P' : '-')
+      + (interrupted.has(key) ? 'I' : '-')
       + (allowLate ? 'A' : 'B')
     if (plain && decoratedRows.get(row) === signature) return
     /* 该调用不在超时接管或中断状态时(或 allow 模式下的超时行), 宿主入口与等待文案必须可见 */
@@ -2389,12 +2396,12 @@ function hideHostWaitText(root: HTMLElement): void {
     const button = ensureBubble(row)
     if (button === undefined) return
     /* 已交还宿主的行不出现插件气泡, 宿主「回答」入口保持可见 */
-    if (passive.has(callId)) {
+    if (passive.has(key)) {
       button.classList.add(HIDDEN_CONTROL_CLASS)
       decoratedRows.set(row, signature)
       return
     }
-    const draft = drafts.get(callId)
+    const draft = drafts.get(key)
     /*
      * allow 模式下宿主入口优先: 插件只读气泡只在宿主入口不可用时(非中英界面、卡片结构改版)
      * 才出现, 两个入口同时挂在一行上会让人不知道点哪个; 结算后宿主换成的「查看回答」
@@ -2405,7 +2412,7 @@ function hideHostWaitText(root: HTMLElement): void {
     button.classList.toggle(HIDDEN_CONTROL_CLASS, hidden)
     if (draft === undefined) {
       /* block 模式下没有草稿也被接管(空草稿超时): 宿主那句「已继续工作, 仍可回答」同样要收起 */
-      if (timedOut.has(callId) && !allowLate) {
+      if (timedOut.has(key) && !allowLate) {
         hideHostReopen(row)
         hideHostWaitText(row)
       }
@@ -2416,7 +2423,7 @@ function hideHostWaitText(root: HTMLElement): void {
     if (button.textContent !== label) button.textContent = label
     if (button.getAttribute(BUBBLE_STATE_ATTRIBUTE) !== BUBBLE_STATE_DRAFT)
       button.setAttribute(BUBBLE_STATE_ATTRIBUTE, BUBBLE_STATE_DRAFT)
-    if (interrupted.has(callId) || (timedOut.has(callId) && !allowLate)) {
+    if (interrupted.has(key) || (timedOut.has(key) && !allowLate)) {
       hideHostReopen(row)
       /*
        * 宿主把等待结果写在这条工具行的摘要里(「已继续工作, 仍可回答」),
@@ -2443,6 +2450,7 @@ function hideHostWaitText(root: HTMLElement): void {
    * 只在"仍可作答"的状态下上报, 已超时或已退让的卡片不再重复发送。
    */
   const reportCurrentDraft = (identity: CardIdentity, card: HTMLElement): void => {
+    const key = callKey(identity.sessionId, identity.callId)
     const current = options()
     /*
      * 只要兜底开着就上报, 是否真的注入由服务端按它自己的配置决定。
@@ -2455,26 +2463,26 @@ function hideHostWaitText(root: HTMLElement): void {
      * 已经判定通道不可用并交还宿主的那一轮不再上报:
      * 继续每轮发送只会产生无人取走的请求, 也改变不了这一轮的结算结果。
      */
-    if (draftSyncFailed.has(identity.callId)) return
+    if (draftSyncFailed.has(key)) return
     /*
      * 收到 ignored 后只冷却一段时长: 服务端登记恢复(热替换完成或重启后)时
      * 必须能重新上报, 否则这一轮提问的草稿就彻底送不出去了。
      */
-    const ignoredAt = draftIgnored.get(identity.callId)
+    const ignoredAt = draftIgnored.get(key)
     if (ignoredAt !== undefined) {
       if (Date.now() - ignoredAt < DRAFT_IGNORED_RETRY_MS) return
-      draftIgnored.delete(identity.callId)
+      draftIgnored.delete(key)
     }
     /*
      * 草稿超出通道上限后按固定间隔重试: 用户删减内容要能恢复上报,
      * 但持续超限时不能每轮都把同一份长文重新序列化并上传一遍。
      */
-    const tooLargeAt = draftTooLargeAt.get(identity.callId)
+    const tooLargeAt = draftTooLargeAt.get(key)
     if (tooLargeAt !== undefined) {
       if (Date.now() - tooLargeAt < DRAFT_TOO_LARGE_RETRY_MS) return
-      draftTooLargeAt.delete(identity.callId)
+      draftTooLargeAt.delete(key)
     }
-    if (timedOut.has(identity.callId) || passive.has(identity.callId)) return
+    if (timedOut.has(key) || passive.has(key)) return
     /*
      * 只上报仍在进行的提问: 已结算的历史卡片也会被扫描到,
      * 为它们持续上报只会产生无人取走的请求, 而且拿不到任何回执信息。
@@ -2489,30 +2497,30 @@ function hideHostWaitText(root: HTMLElement): void {
     const waitingByStatus = Array.from(card.querySelectorAll(WAIT_STATUS_SELECTOR)).some(
       (element) => (element.textContent ?? '').trim() !== '',
     )
-    if (!callActive.has(identity.callId) && !hostStillWaiting(card) && !waitingByStatus) return
+    if (!callActive.has(key) && !hostStillWaiting(card) && !waitingByStatus) return
     rememberCallSession(identity)
     const progress = readProgress(card)
-    const projected = projectedCounts.get(identity.callId) ?? 1
+    const projected = projectedCounts.get(key) ?? 1
     const count = Math.max(progress?.count ?? 1, projected)
     const items = applyCustomChoice(
       mergeDrafts(
-        gateDraftSelections(readHostDrafts(identity, count), identity.callId),
-        readLiveDrafts(card, count, readLiveSelected(card, identity.callId)),
-        lastDrafts.get(identity.callId),
+        gateDraftSelections(readHostDrafts(identity, count), identity),
+        readLiveDrafts(card, count, readLiveSelected(card, identity)),
+        lastDrafts.get(key),
         count,
         progress?.index,
       ),
-      identity.callId,
+      key,
     )
     /*
      * 空草稿也要上报: 服务端据此知道"确实没有草稿", 工具到期时不必再空等一段宽限时间,
      * 用户清空输入后服务端拿到的也是空草稿, 不会把旧值当成用户还留着的内容。
      * 上报空草稿不等于交出卡片, 卡片怎么处理仍由超时收尾逻辑决定。
      */
-    const last = draftReportedAt.get(identity.callId)
+    const last = draftReportedAt.get(key)
     const now = Date.now()
     if (last !== undefined && now - last < DRAFT_REPORT_INTERVAL_MS) return
-    draftReportedAt.set(identity.callId, now)
+    draftReportedAt.set(key, now)
     /* 宿主提交时会 trim 自由文本(宿主产物 client.js:978), 上报前同样 trim, 免得把首尾空白交给模型 */
     const answers = items.map((item, index) => {
       const custom = item.custom.trim()
@@ -2526,7 +2534,6 @@ function hideHostWaitText(root: HTMLElement): void {
      * 上报失败不能默默吞掉: 草稿随工具的返回值进入模型上下文, 通道不通时模型根本拿不到草稿。
      * 连续失败达到阈值后标记该调用通道不可用, 卡片交还宿主, 并在界面上给出可见提示。
      */
-    const callId = identity.callId
     void reportDraftSnapshot(identity, answers).then((reply) => {
       if (disposed) return
       /*
@@ -2547,44 +2554,44 @@ function hideHostWaitText(root: HTMLElement): void {
        * 因此失败类回执一律不再写这两个映射。
        * 成功回执仍要撤掉旧的「草稿过长」提示并重绘卡片, 既有行为不变。
        */
-      const settled = forgotten.has(callId)
+      const settled = forgotten.has(key)
       if (reply.ok) {
-        draftSyncFailures.delete(callId)
-        draftSyncFailed.delete(callId)
+        draftSyncFailures.delete(key)
+        draftSyncFailed.delete(key)
         /*
          * 服务端没有可用登记时, 这份快照不会随任何 pending 结果交给模型,
          * 继续上报只是白跑请求, 因此标记该调用后直接返回。
          */
         if (reply.ignored === true) {
-          draftIgnored.set(callId, Date.now())
+          draftIgnored.set(key, Date.now())
           return
         }
         /*
          * 成功上报说明当前草稿已经送达, 之前那条「草稿过长」的提示必须撤掉;
          * 服务端没有可用登记(调用已结算或本来就不限时)时同样不必保留提示。
          */
-        draftTooLargeAt.delete(callId)
-        if (draftTooLarge.delete(callId)) {
+        draftTooLargeAt.delete(key)
+        if (draftTooLarge.delete(key)) {
           const card = findCard(identity)
           if (card !== undefined) decorateCard(card, identity)
         }
         return
       }
       if (settled) return
-      if (reply.reason === 'bad-call-id') {
+      if (reply.reason === 'bad-call-id' || reply.reason === 'bad-session-id') {
         /*
          * 调用标识不符合通道格式属于内容问题, 不是通道故障:
          * 计入连续失败会让整轮被判定为通道不可用并把卡片交还宿主, 反而掩盖真实原因。
          */
-        if (!badCallIdWarned.has(callId)) {
-          badCallIdWarned.add(callId)
-          console.warn('[question-timeout-protection] 调用标识不符合通道格式, 这一轮的草稿无法送达')
+        if (!badCallIdWarned.has(key)) {
+          badCallIdWarned.add(key)
+          console.warn('[question-timeout-protection] 调用或会话标识不符合通道格式, 这一轮的草稿无法送达')
         }
         /*
          * 草稿永远送不到, 就不能按超时收走卡片: 交还宿主原版路径,
          * 让用户还能在卡片里作答, 而不是看着卡片消失却没有任何提示。
          */
-        syncUnavailable.add(callId)
+        syncUnavailable.add(key)
         const badIdCard = findCard(identity)
         if (badIdCard !== undefined) decorateCard(badIdCard, identity)
         return
@@ -2594,20 +2601,20 @@ function hideHostWaitText(root: HTMLElement): void {
          * 内容本身超出通道上限, 与通道故障无关: 不计入连续失败次数,
          * 否则一份长文草稿会连带把整条通道判成不可用。
          */
-        draftTooLargeAt.set(identity.callId, Date.now())
-        if (!draftTooLarge.has(identity.callId)) {
-          draftTooLarge.add(identity.callId)
+        draftTooLargeAt.set(key, Date.now())
+        if (!draftTooLarge.has(key)) {
+          draftTooLarge.add(key)
           console.warn('[question-timeout-protection] 草稿快照超过通道上限, 本次未能送达')
           const card = findCard(identity)
           if (card !== undefined) decorateCard(card, identity)
         }
         return
       }
-      const failures = (draftSyncFailures.get(identity.callId) ?? 0) + 1
-      draftSyncFailures.set(identity.callId, failures)
+      const failures = (draftSyncFailures.get(key) ?? 0) + 1
+      draftSyncFailures.set(key, failures)
       if (failures < DRAFT_SYNC_FAILURE_THRESHOLD) return
-      if (draftSyncFailed.has(identity.callId)) return
-      draftSyncFailed.add(identity.callId)
+      if (draftSyncFailed.has(key)) return
+      draftSyncFailed.add(key)
       console.warn(
         '[question-timeout-protection] 草稿快照上报连续失败, 本次问答改由宿主原版处理',
       )
@@ -2619,23 +2626,24 @@ function hideHostWaitText(root: HTMLElement): void {
   /* 评估一行 continued 投影: 按题收集草稿, 按兜底范围提交或收起卡片 */
   const evaluateRow = (identity: CardIdentity, row: ProjectionRow): void => {
     rememberCallSession(identity)
+    const key = callKey(identity.sessionId, identity.callId)
     const card = findCard(identity)
-    if (handled.has(row.callId)) return
-    const stored = lastDrafts.get(row.callId)
+    if (handled.has(key)) return
+    const stored = lastDrafts.get(key)
     /* 卡片还没挂载也没有历史记录时先挂起, 等扫描到卡片再评估, 避免丢失卡里已填内容 */
     if (card === undefined && stored === undefined) {
-      deferred.set(row.callId, row)
+      deferred.set(key, row)
       return
     }
-    handled.add(row.callId)
-    deferred.delete(row.callId)
+    handled.add(key)
+    deferred.delete(key)
     /*
      * 题数与上报链路用同一口径: 投影里的题数可能少于卡片分页数, 也可能是空数组,
      * 只按 row.questions.length 会在结算那一刻把后面几题的草稿截掉,
      * 极端情况下 items 为空, 一份非空草稿会被当成空草稿处理并直接关卡片。
      */
     const progress = card === undefined ? undefined : readProgress(card)
-    const count = Math.max(progress?.count ?? 1, projectedCounts.get(row.callId) ?? 1, row.questions.length)
+    const count = Math.max(progress?.count ?? 1, projectedCounts.get(key) ?? 1, row.questions.length)
     const liveIndex = progress?.index
     /*
      * 结算时的草稿以宿主的持久化记录为主: 宿主在用户每次改动时同步写一次,
@@ -2644,15 +2652,15 @@ function hideHostWaitText(root: HTMLElement): void {
      */
     const items = applyCustomChoice(
       mergeDrafts(
-        gateDraftSelections(readHostDrafts(identity, count), identity.callId),
-        readLiveDrafts(card, count, card === undefined ? [] : readLiveSelected(card, row.callId)),
+        gateDraftSelections(readHostDrafts(identity, count), identity),
+        readLiveDrafts(card, count, card === undefined ? [] : readLiveSelected(card, identity)),
         stored,
         count,
         liveIndex,
       ),
-      row.callId,
+      key,
     )
-    lastDrafts.set(row.callId, items)
+    lastDrafts.set(key, items)
     const current = options()
     /*
      * 接管条件只有两条: 超时草稿兜底开启, 且草稿非空; 另外「无限等待」上报失败时让路,
@@ -2665,8 +2673,8 @@ function hideHostWaitText(root: HTMLElement): void {
      */
     const takeover =
       current.draftFallback
-      && !syncUnavailable.has(row.callId)
-      && !draftSyncFailed.has(row.callId)
+      && !syncUnavailable.has(key)
+      && !draftSyncFailed.has(key)
       && items.some(hasItemContent)
     if (!takeover) {
       /*
@@ -2678,8 +2686,8 @@ function hideHostWaitText(root: HTMLElement): void {
        */
       const emptyDraftTimeout =
         current.draftFallback
-        && !syncUnavailable.has(row.callId)
-        && !draftSyncFailed.has(row.callId)
+        && !syncUnavailable.has(key)
+        && !draftSyncFailed.has(key)
         && !items.some(hasItemContent)
       if (emptyDraftTimeout) {
         /*
@@ -2687,26 +2695,26 @@ function hideHostWaitText(root: HTMLElement): void {
          * 不会把已经按 allow 结算的问答补刀锁死。
          */
         const allowLate = keepsLateAnswer()
-        settledModes.set(row.callId, allowLate)
-        timedOut.add(row.callId)
-        drafts.delete(row.callId)
+        settledModes.set(key, allowLate)
+        timedOut.add(key)
+        drafts.delete(key)
         closeCardAfterTimeout(identity, allowLate)
         return
       }
-      passive.add(row.callId)
-      timedOut.delete(row.callId)
-      drafts.delete(row.callId)
+      passive.add(key)
+      timedOut.delete(key)
+      drafts.delete(key)
       /* 交还宿主: 丢弃收起记录, 必要时把已经被撤下来的座位放回去 */
-      panelState.release(identity.sessionId, row.callId)
+      panelState.release(identity.sessionId, identity.callId)
       if (card !== undefined) restoreCard(card)
       return
     }
     /* 作答模式在结算那一刻定下, 之后就按这个值收尾与显示, 不随配置热切换改变 */
     const allowLate = keepsLateAnswer()
-    settledModes.set(row.callId, allowLate)
-    timedOut.add(row.callId)
+    settledModes.set(key, allowLate)
+    timedOut.add(key)
     /* 走到这里说明已接管, 草稿兜底开关必然为真, 直接记快照即可 */
-    drafts.set(row.callId, { sessionId: identity.sessionId, callId: row.callId, questions: row.questions, items })
+    drafts.set(key, { sessionId: identity.sessionId, callId: identity.callId, questions: row.questions, items })
     pruneDrafts()
     /*
      * 草稿进上下文的唯一通道是工具的返回值: 超时前客户端已经把草稿快照交给服务端,
@@ -2735,36 +2743,38 @@ function hideHostWaitText(root: HTMLElement): void {
     const live = new Set<string>()
     for (const row of active as ProjectionRow[]) {
       if (typeof row.callId !== 'string') continue
-      live.add(row.callId)
-      seenLive.add(row.callId)
+      const key = callKey(sessionId, row.callId)
+      live.add(key)
+      seenLive.add(key)
       /* 仍在 active 的行才算进行中的提问, 只有它们值得上报草稿 */
-      callActive.add(row.callId)
+      callActive.add(key)
       /* 行重新出现在投影里, 说明这一轮还在进行, 不是已回收 */
-      forgotten.delete(row.callId)
-      callTouchedAt.set(row.callId, Date.now())
+      forgotten.delete(key)
+      callTouchedAt.set(key, Date.now())
       if (!Array.isArray(row.questions)) continue
       /*
        * 记下投影里的题目数: 卡片上的分页文案有时读不到,
        * 那时上报草稿按这个题数来, 免得只报第一题而把后面的题丢掉。
        * 必须对全部活动行记录: 草稿上报发生在提问进行中(open), 等到 continued 才记就晚了。
        */
-      projectedCounts.set(row.callId, row.questions.length)
-      projectedQuestions.set(row.callId, row.questions)
+      projectedCounts.set(key, row.questions.length)
+      projectedQuestions.set(key, row.questions)
       if (row.state !== 'continued') continue
       evaluateRow({ sessionId, callId: row.callId }, row)
     }
     /*
      * 该行一旦离开 active 就说明已经结算(无论是插件提交, 用户自己提交, 还是宿主处理),
      * 这里统一回收状态, 不再依赖"点了提交按钮"这一条路径。
-     * 只回收本会话的调用: 状态表是跨会话共享的, 用单会话的 active 去清全局登记,
-     * 多会话同时打开时会互相把对方的接管状态抹掉。
+     * active 集合里带会话标识, 只回收本会话离开 active 的复合键,
+     * 多会话同时打开时不会互相把对方的接管状态抹掉。
      */
-    for (const callId of knownCallIds()) {
-      if (live.has(callId)) continue
-      if (callSessionOf(callId) !== sessionId) continue
+    const prefix = sessionId + '\n'
+    for (const key of knownCallIds()) {
+      if (live.has(key)) continue
+      if (!key.startsWith(prefix)) continue
       /* 从没进过投影的调用(PTC 子调用在途)不在这里回收, 交给 TTL 与容量兜底 */
-      if (!seenLive.has(callId)) continue
-      forgetCall(callId)
+      if (!seenLive.has(key)) continue
+      forgetCall(key)
     }
   }
 
@@ -2916,7 +2926,7 @@ function hideHostWaitText(root: HTMLElement): void {
     const target = event.target
     if (!(target instanceof Element)) return
     /*
-     * 先记录用户点过选项: 宿主 0.2.2 打开卡片时就会预选推荐项,
+     * 先记录用户点过选项: 宿主打开卡片时就会预选推荐项,
      * 只有用户实际点过选项, 卡片上的 aria-checked 才能当作他的选择。
      */
     const option = target.closest('button[role="radio"], button[role="checkbox"]')
@@ -2932,16 +2942,17 @@ function hideHostWaitText(root: HTMLElement): void {
            */
           rememberCallSession(identity)
           const index = readProgress(card)?.index ?? 0
-          const touched = optionInteractions.get(identity.callId) ?? new Set<number>()
+          const key = callKey(identity.sessionId, identity.callId)
+          const touched = optionInteractions.get(key) ?? new Set<number>()
           touched.add(index)
-          optionInteractions.set(identity.callId, touched)
+          optionInteractions.set(key, touched)
           /*
            * 单选题: 点预设选项等于放弃「自定义回答」这一项。
            * 输入过的内容继续留在 typedCustom 里, 由提示按钮提供恢复入口, 不再写回输入框 ——
            * 宿主的单选只要输入框有内容就以自定义为准, 回填会把刚选中的选项又清掉。
            */
           if (card.querySelector('[role="group"]') === null) {
-            setCustomChoice(identity.callId, index, false)
+            setCustomChoice(key, index, false)
             ensureCustomChoiceUI(card, identity)
           }
         }
@@ -2957,7 +2968,8 @@ function hideHostWaitText(root: HTMLElement): void {
       const identity = parseCardKey(card instanceof HTMLElement ? card.getAttribute('data-question-key') : null)
       if (!(card instanceof HTMLElement) || identity === undefined) return
       const index = readProgress(card)?.index ?? 0
-      setCustomChoice(identity.callId, index, true)
+      const key = callKey(identity.sessionId, identity.callId)
+      setCustomChoice(key, index, true)
       rememberCallSession(identity)
       const field = customFieldOf(card)
       if (field !== undefined) {
@@ -2965,9 +2977,9 @@ function hideHostWaitText(root: HTMLElement): void {
          * 目标内容取"记住的输入"优先, 其次取输入框现有值(刷新后宿主持久化草稿里有内容,
          * 但内存表是空的); 两者都没有才是空自定义。绝不能无条件写空串, 那会删掉用户的输入。
          */
-        const typed = typedCustomAt(identity.callId, index)
+        const typed = typedCustomAt(key, index)
         const intended = typed ?? field.value
-        if (intended !== '') rememberTypedCustom(identity.callId, index, intended)
+        if (intended !== '') rememberTypedCustom(key, index, intended)
         /*
          * 写两次并复核: 同值写入会被 React 去重, 宿主收不到 onChange, 单选的 selected
          * 就清不掉 —— 回车/下一题/提交会把用户没点过的预设项交出去。
@@ -3001,9 +3013,9 @@ function hideHostWaitText(root: HTMLElement): void {
       event.stopPropagation()
       const row = button.closest(ASK_ROW_SELECTOR)
       if (!(row instanceof HTMLElement)) return
-      const callId = resolveCallId(row)
-      if (callId === undefined) return
-      const draft = drafts.get(callId)
+      const identity = resolveIdentity(row)
+      if (identity === undefined) return
+      const draft = drafts.get(callKey(identity.sessionId, identity.callId))
       if (draft === undefined) return
       if (panel !== undefined && panelAnchor === button) closeDraftPanel()
       else openDraftPanel(draft, button)
@@ -3016,10 +3028,11 @@ function hideHostWaitText(root: HTMLElement): void {
     const card = button.closest(QUESTION_CARD_SELECTOR)
     const identity = parseCardKey(card instanceof HTMLElement ? card.getAttribute('data-question-key') : null)
     if (identity === undefined) return
-    paused.delete(identity.callId)
-    deadlines.delete(identity.callId)
-    lastDrafts.delete(identity.callId)
-    clearCustomState(identity.callId)
+    const key = callKey(identity.sessionId, identity.callId)
+    paused.delete(key)
+    deadlines.delete(key)
+    lastDrafts.delete(key)
+    clearCustomState(key)
   }
   document.addEventListener('click', onDocumentClick, true)
 
@@ -3106,10 +3119,11 @@ function hideHostWaitText(root: HTMLElement): void {
       const identity = parseCardKey(element.getAttribute('data-question-key'))
       if (identity === undefined) continue
       const cardKey = QUESTION_CARD_KEY_PREFIX + identity.sessionId + ':' + identity.callId
+      const key = callKey(identity.sessionId, identity.callId)
       /* 超时兜底不依赖界面开关, 因此延迟评估必须在开关之外执行 */
-      const pending = deferred.get(identity.callId)
+      const pending = deferred.get(key)
       if (pending !== undefined) {
-        deferred.delete(identity.callId)
+        deferred.delete(key)
         evaluateRow(identity, pending)
       }
       /*
@@ -3136,30 +3150,30 @@ function hideHostWaitText(root: HTMLElement): void {
        */
       if (
         enhancementOn
-        && !passive.has(identity.callId)
-        && !timedOut.has(identity.callId)
-        && (callActive.has(identity.callId) || hostStillWaiting(element))
+        && !passive.has(key)
+        && !timedOut.has(key)
+        && (callActive.has(key) || hostStillWaiting(element))
       ) {
         ensureCustomChoiceUI(element, identity)
       } else {
         removeCustomChoiceUI(element)
       }
-      if (enhancementOn && (callActive.has(identity.callId) || hostStillWaiting(element))) {
-        const previous = lastDrafts.get(identity.callId)
+      if (enhancementOn && (callActive.has(key) || hostStillWaiting(element))) {
+        const previous = lastDrafts.get(key)
         const progress = readProgress(element)
         const count = Math.max(progress?.count ?? 1, previous?.length ?? 1)
         /* 参数顺序必须与 evaluateRow 一致, 取舍规则也必须一致 */
         lastDrafts.set(
-          identity.callId,
+          key,
           applyCustomChoice(
             mergeDrafts(
-              gateDraftSelections(readHostDrafts(identity, count), identity.callId),
-              readLiveDrafts(element, count, readLiveSelected(element, identity.callId)),
+              gateDraftSelections(readHostDrafts(identity, count), identity),
+              readLiveDrafts(element, count, readLiveSelected(element, identity)),
               previous,
               count,
               progress?.index,
             ),
-            identity.callId,
+            key,
           ),
         )
       }
@@ -3169,7 +3183,7 @@ function hideHostWaitText(root: HTMLElement): void {
        * 超时收尾不在这里: 撤座与收起状态由 panelState 独立负责, 与界面开关无关。
        */
       if (enhancementOn) decorateCard(element, identity)
-      if (!enhancementOn || passive.has(identity.callId)) restoreCardOnce(element, cardKey)
+      if (!enhancementOn || passive.has(key)) restoreCardOnce(element, cardKey)
       /*
        * 提问还没超时的时候就把草稿持续交给服务端: 工具到期时直接从服务端取这份快照,
        * 随 pending 返回值一起交给模型, 不再依赖事后的晚回复通道。
@@ -3263,8 +3277,9 @@ function hideHostWaitText(root: HTMLElement): void {
     if (field === undefined || field !== target) return
     /* 多选题的自定义与选项可以并存, 不参与单选的选择状态 */
     if (card.querySelector('[role="radiogroup"]') === null) return
-    rememberTypedCustom(identity.callId, index, field.value)
-    setCustomChoice(identity.callId, index, true)
+    const key = callKey(identity.sessionId, identity.callId)
+    rememberTypedCustom(key, index, field.value)
+    setCustomChoice(key, index, true)
     ensureCustomChoiceUI(card, identity)
   }
   window.addEventListener('storage', onDraftStorageChange)
@@ -3332,6 +3347,9 @@ function hideHostWaitText(root: HTMLElement): void {
     if (enhancementUsers <= 0) document.documentElement.classList.remove(CARD_ENHANCEMENTS_CLASS)
     syncUnavailable.clear()
     autoInfiniteAttempted.clear()
+    forgotten.clear()
+    lastDrafts.clear()
+    drafts.clear()
     subscribeWarned.clear()
     evaluateWarned.clear()
   }

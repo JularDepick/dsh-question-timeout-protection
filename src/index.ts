@@ -8,7 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { Config } from './config'
-import { DEFAULT_PTC_BUDGET_MS, PLUGIN_NAME } from './constants'
+import { DEFAULT_PTC_BUDGET_MS, DEFAULT_PTC_MAX_BUDGET_MS, PLUGIN_NAME } from './constants'
 import { installRunBudgetTracking } from './ptc/budget'
 import { QuestionTimeoutService } from './question/service'
 import { registerQuestionSyncRoute, stopQuestionSync } from './sync/server'
@@ -31,13 +31,23 @@ export function apply(ctx: Context, config: Config): void {
    * 因此把每次 run_code 的预算记下来, 让提问工具在子调用里收敛等待时长。
    * 缺省预算优先取宿主 PTC 运行时公布的值, 取不到时用与宿主一致的常量兜底。
    */
-  let ptcDefaultBudgetMs = DEFAULT_PTC_BUDGET_MS
+  let ptcRuntimeHolder: { ptcRuntime?: { timeout?: { defaultMs?: unknown; maxMs?: unknown } } } | undefined
   ctx.inject(['ptcRuntime'], (scoped?: Context) => {
-    const holder = (scoped ?? ctx) as unknown as { ptcRuntime?: { timeout?: { defaultMs?: unknown } } }
-    const value = holder.ptcRuntime?.timeout?.defaultMs
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) ptcDefaultBudgetMs = value
+    ptcRuntimeHolder = (scoped ?? ctx) as unknown as {
+      ptcRuntime?: { timeout?: { defaultMs?: unknown; maxMs?: unknown } }
+    }
   })
-  ctx.effect(() => installRunBudgetTracking(ctx, () => ptcDefaultBudgetMs))
+  const readPositiveMs = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+  /*
+   * 每次登记时重新读取, 跟随 ptcRuntime.timeout 的当前值: 部署配置可能把 maxMs 调小,
+   * 缺省预算与显式 timeoutMs 都必须按宿主上限截断, 否则插件的截止时刻会晚于真实硬停。
+   */
+  const ptcDefaultBudgetMs = (): number =>
+    readPositiveMs(ptcRuntimeHolder?.ptcRuntime?.timeout?.defaultMs, DEFAULT_PTC_BUDGET_MS)
+  const ptcMaxBudgetMs = (): number =>
+    readPositiveMs(ptcRuntimeHolder?.ptcRuntime?.timeout?.maxMs, DEFAULT_PTC_MAX_BUDGET_MS)
+  ctx.effect(() => installRunBudgetTracking(ctx, ptcDefaultBudgetMs, ptcMaxBudgetMs))
   let syncStarted = false
   /*
    * 状态通道挂在宿主自带的 HTTP 服务上: 同源、免 CORS, 也不会与另一个实例抢端口。

@@ -3,7 +3,7 @@
  *
  * 宿主的「无限等待」只是浏览器本地状态, 服务端拿不到点击事件。
  * 这里把一个只接收状态上报的小 HTTP 端点挂在宿主自带的 HTTP 服务上:
- * 客户端点击「无限等待」时上报 callId, 工具侧到期时据此改为继续阻塞等待;
+ * 客户端点击「无限等待」时上报 sessionId 与 callId, 工具侧到期时按同一复合键改为继续阻塞等待;
  * 客户端也会在提问进行中上报草稿快照, 工具到期时取走这份快照随 pending 结果交给模型。
  *
  * 端点挂在宿主服务上而不是自开回环端口, 是为了让通道与界面同源:
@@ -16,6 +16,7 @@
 
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { callStateKey, splitCallStateKey } from '../call-key'
 import { SYNC_PATH, SYNC_REQUEST_TIMEOUT_MS } from '../constants'
 
 /**
@@ -48,10 +49,13 @@ const MAX_BODY_LENGTH = 256 * 1024
  */
 const CALL_ID_PATTERN = /^[^\u0000-\u0020\u007f]{1,200}$/
 
+/* sessionId 与 callId 一起做状态键; 同样只挡空白与控制字符, 不假定宿主标识字符集 */
+const SESSION_ID_PATTERN = /^[^\u0000-\u0020\u007f]{1,200}$/
+
 /* 集合上限: 超出后丢弃最早登记的一项, 防止被撑爆 */
 const MAX_INFINITE_CALLS = 512
 
-/* 已上报的超时草稿(键为 callId), 工具到期时取走 */
+/* 已上报的超时草稿(键为 sessionId+callId 复合键), 工具到期时取走 */
 const draftReports = new Map<string, DraftAnswer[]>()
 
 /* 草稿上报时间: 客户端在调用结算后仍可能继续上报, 没有时间戳就会一直留在内存里 */
@@ -70,7 +74,7 @@ const settledCalls = new Map<string, number>()
 const syncToken = randomBytes(24).toString('hex')
 
 /*
- * 权威到期时刻(键为 callId): 工具执行时写入, 服务端据此判断晚到的「无限等待」是否已过期。
+ * 权威到期时刻(键为 sessionId+callId 复合键): 工具执行时写入, 服务端据此判断晚到的「无限等待」是否已过期。
  * 客户端自报的截止时刻由卡片倒计时反推, 起点比工具计时晚, 只能当兜底。
  */
 const callDeadlines = new Map<string, number>()
@@ -96,33 +100,39 @@ const SETTLE_MS = 1000
 const POLL_INTERVAL_MS = 100
 
 /* 登记一个无限等待调用 */
-function rememberInfiniteCall(callId: string): void {
-  if (infiniteCalls.size >= MAX_INFINITE_CALLS && !infiniteCalls.has(callId)) {
+function rememberInfiniteCall(sessionId: string, callId: string): void {
+  const key = callStateKey(sessionId, callId)
+  if (infiniteCalls.size >= MAX_INFINITE_CALLS && !infiniteCalls.has(key)) {
     const oldest = infiniteCalls.keys().next()
     if (!oldest.done) infiniteCalls.delete(oldest.value)
   }
-  infiniteCalls.set(callId, Date.now())
+  /* 先删再写, 让刚更新过的键排到队尾, 容量淘汰不会先删它 */
+  infiniteCalls.delete(key)
+  infiniteCalls.set(key, Date.now())
 }
 
 /*
  * 登记客户端上报的超时草稿。
  * 工具到期时会等一小段时间等这份上报, 拿到后随 pending 结果一起交给模型。
  */
-export function reportDraft(callId: string, answers: DraftAnswer[]): boolean {
+export function reportDraft(sessionId: string, callId: string, answers: DraftAnswer[]): boolean {
+  const key = callStateKey(sessionId, callId)
   /*
    * 只收「限时提问」的草稿: 阻塞提问(timeout=-1)不登记权威到期时刻,
    * 它永远不会按超时结算, 收下的快照没有取用者, 只会在内存里躺到过期。
    */
-  if (!callDeadlines.has(callId)) return false
-  if (draftReports.size >= MAX_DRAFT_SNAPSHOTS && !draftReports.has(callId)) {
+  if (!callDeadlines.has(key)) return false
+  if (draftReports.size >= MAX_DRAFT_SNAPSHOTS && !draftReports.has(key)) {
     const oldest = draftReports.keys().next()
     if (!oldest.done) {
       draftReports.delete(oldest.value)
       draftReportedAt.delete(oldest.value)
     }
   }
-  draftReports.set(callId, answers)
-  draftReportedAt.set(callId, Date.now())
+  draftReports.delete(key)
+  draftReports.set(key, answers)
+  draftReportedAt.delete(key)
+  draftReportedAt.set(key, Date.now())
   return true
 }
 
@@ -136,34 +146,36 @@ export function reportDraft(callId: string, answers: DraftAnswer[]): boolean {
  * 已经有一份快照时只再等 SETTLE_MS 就返回, 因此这条路径上留给用户补交的窗口是 SETTLE_MS,
  * 而不是调用方传入的整个宽限期。
  */
-export async function awaitDraft(callId: string, timeoutMs: number): Promise<DraftAnswer[] | undefined> {
+export async function awaitDraft(sessionId: string, callId: string, timeoutMs: number): Promise<DraftAnswer[] | undefined> {
+  const key = callStateKey(sessionId, callId)
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (infiniteCalls.has(callId)) {
+    if (infiniteCalls.has(key)) {
       /* 用户刚点了「无限等待」: 这一轮不该按超时结算, 草稿留到之后再取 */
       return undefined
     }
-    const reported = draftReports.get(callId)
+    const reported = draftReports.get(key)
     if (reported !== undefined) {
       /* 已有一份就再等一小段, 收下更晚到达的更新 */
       await sleep(SETTLE_MS)
-      if (infiniteCalls.has(callId)) return undefined
-      const latest = draftReports.get(callId)
-      draftReports.delete(callId)
-      draftReportedAt.delete(callId)
+      if (infiniteCalls.has(key)) return undefined
+      const latest = draftReports.get(key)
+      draftReports.delete(key)
+      draftReportedAt.delete(key)
       return latest ?? reported
     }
     await sleep(POLL_INTERVAL_MS)
   }
-  draftReports.delete(callId)
-  draftReportedAt.delete(callId)
+  draftReports.delete(key)
+  draftReportedAt.delete(key)
   return undefined
 }
 
 /* 丢弃某次调用残留的草稿快照 */
-export function clearDraft(callId: string): void {
-  draftReports.delete(callId)
-  draftReportedAt.delete(callId)
+export function clearDraft(sessionId: string, callId: string): void {
+  const key = callStateKey(sessionId, callId)
+  draftReports.delete(key)
+  draftReportedAt.delete(key)
 }
 
 /*
@@ -172,8 +184,10 @@ export function clearDraft(callId: string): void {
  * 而结算时清掉权威到期时刻后, 晚到的上报会退回客户端自报的时刻并被当成有效,
  * 因此这里留一条有存活期的结算标记。
  */
-export function markCallSettled(callId: string): void {
-  settledCalls.set(callId, Date.now())
+export function markCallSettled(sessionId: string, callId: string): void {
+  const key = callStateKey(sessionId, callId)
+  settledCalls.delete(key)
+  settledCalls.set(key, Date.now())
   while (settledCalls.size > MAX_TRACKED_CALLS) {
     const oldest = settledCalls.keys().next()
     if (oldest.done) break
@@ -485,7 +499,9 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
   /* 只读诊断端点: 返回已登记过的调用, 便于排查「无限等待」是否真的送达 */
   if (request.method === 'GET' && request.url === SYNC_PATH + '-state') {
     response.writeHead(200, { 'content-type': 'application/json' })
-    response.end(JSON.stringify({ calls: [...infiniteCalls.keys()] }))
+    response.end(JSON.stringify({
+      calls: [...infiniteCalls.keys()].map((key) => splitCallStateKey(key) ?? key),
+    }))
     return
   }
   if (request.method !== 'POST' || request.url !== SYNC_PATH) {
@@ -556,6 +572,7 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
     const body = Buffer.concat(chunks).toString('utf8')
     try {
       const parsed = JSON.parse(body) as {
+        sessionId?: unknown
         callId?: unknown
         infinite?: unknown
         answers?: unknown
@@ -570,26 +587,38 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
         response.end(JSON.stringify({ ok: false, reason: 'bad-call-id' }))
         return
       }
+      /*
+       * sessionId 与 callId 一起构成状态键: 只带 callId 的上报无法确定归属,
+       * 必须拒绝, 否则不同会话复用同一 callId 时仍会串草稿与无限等待。
+       */
+      if (typeof parsed.sessionId !== 'string' || !SESSION_ID_PATTERN.test(parsed.sessionId)) {
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ ok: false, reason: 'bad-session-id' }))
+        return
+      }
+      const sessionId = parsed.sessionId
+      const callId = parsed.callId
+      const stateKey = callStateKey(sessionId, callId)
       if (parsed.infinite === false) {
         /*
          * 客户端放弃冻结(宿主暂停控件缺失或通道回执异常)时撤销登记。
          * 留着这条登记会让工具到期后继续阻塞, 而界面已经把这一轮交还宿主,
          * 模型与界面的结论就对不上了。
          */
-        clearInfiniteWait(parsed.callId)
+        clearInfiniteWait(sessionId, callId)
       } else if (parsed.infinite === true) {
         /*
          * 到期判定以服务端的权威时刻为准: 工具执行时登记的截止时刻。
          * 客户端自报的截止时刻只作兜底 —— 它由卡片倒计时反推, 起点比工具计时晚,
          * 拿它当准会放过已经晚到的「无限等待」, 让界面显示「已暂停」而模型已经超时。
          */
-        if (settledCalls.has(parsed.callId)) {
+        if (settledCalls.has(stateKey)) {
           /* 这一轮提问已经结算并交给模型, 再登记「无限等待」只会让界面与模型状态对不上 */
           response.writeHead(200, { 'content-type': 'application/json' })
           response.end(JSON.stringify({ ok: false, reason: 'expired' }))
           return
         }
-        const authority = callDeadlines.get(parsed.callId)
+        const authority = callDeadlines.get(stateKey)
         const clientDeadline =
           typeof parsed.deadline === 'number' && Number.isFinite(parsed.deadline) ? parsed.deadline : undefined
         const effective = authority ?? clientDeadline
@@ -598,13 +627,13 @@ function handleStateRequest(request: IncomingMessage, response: ServerResponse):
           response.end(JSON.stringify({ ok: false, reason: 'expired' }))
           return
         }
-        rememberInfiniteCall(parsed.callId)
+        rememberInfiniteCall(sessionId, callId)
       } else if (Array.isArray(parsed.answers)) {
         /*
          * 没有登记的调用(已结算的历史卡片, 阻塞提问)收下也没有取用者,
          * 这里明说丢弃, 客户端才不会以为草稿已经送达。
          */
-        if (!reportDraft(parsed.callId, normalizeAnswers(parsed.answers))) {
+        if (!reportDraft(sessionId, callId, normalizeAnswers(parsed.answers))) {
           response.writeHead(200, { 'content-type': 'application/json' })
           response.end(JSON.stringify({ ok: true, ignored: true }))
           return
@@ -635,9 +664,8 @@ export function registerQuestionSyncRoute(webServer: {
     path: string
     handler: (req: IncomingMessage, res: ServerResponse) => void
     /**
-     * 0.3.0 起宿主按路由做鉴权, 缺省是 required(要求已认证的 Peer);
+     * 宿主按路由做鉴权, 缺省是 required(要求已认证的 Peer);
      * 这条通道靠自己的页面令牌与来源校验把门, 因此显式要求匿名放行。
-     * 0.2.2 不认这个字段, 多传会被忽略。
      */
     auth?: 'anonymous' | 'required' | 'deny'
   }) => () => void
@@ -736,8 +764,19 @@ export function hasSyncChannel(): boolean {
  * 登记一次调用的权威到期时刻(毫秒)。
  * 工具在开始等待时写入, 服务端据此判定晚到的「无限等待」是否已经过期。
  */
-export function registerCallDeadline(callId: string, deadline: number): void {
-  callDeadlines.set(callId, deadline)
+export function registerCallDeadline(sessionId: string, callId: string, deadline: number): void {
+  const key = callStateKey(sessionId, callId)
+  /*
+   * 同一会话的后续轮次可能复用 callId: 新调用登记时必须清掉上一轮的结算标记、
+   * 无限等待与草稿残留, 否则新调用会被旧 settled 判成 expired 或读到旧草稿。
+   */
+  settledCalls.delete(key)
+  infiniteCalls.delete(key)
+  draftReports.delete(key)
+  draftReportedAt.delete(key)
+  callQuestionOrders.delete(key)
+  callDeadlines.delete(key)
+  callDeadlines.set(key, deadline)
   sweepTrackedCalls()
 }
 
@@ -748,34 +787,36 @@ export function registerCallDeadline(callId: string, deadline: number): void {
 const callQuestionOrders = new Map<string, string[]>()
 
 /* 登记一次调用的题目顺序 */
-export function registerCallQuestions(callId: string, ids: readonly string[]): void {
-  callQuestionOrders.set(callId, [...ids])
+export function registerCallQuestions(sessionId: string, callId: string, ids: readonly string[]): void {
+  const key = callStateKey(sessionId, callId)
+  callQuestionOrders.delete(key)
+  callQuestionOrders.set(key, [...ids])
   sweepTrackedCalls()
 }
 
 /* 丢弃某次调用残留的题目顺序 */
-export function clearCallQuestions(callId: string): void {
-  callQuestionOrders.delete(callId)
+export function clearCallQuestions(sessionId: string, callId: string): void {
+  callQuestionOrders.delete(callStateKey(sessionId, callId))
 }
 
 /* 读取一次调用的题目顺序 */
-export function callQuestionOrder(callId: string): readonly string[] | undefined {
-  return callQuestionOrders.get(callId)
+export function callQuestionOrder(sessionId: string, callId: string): readonly string[] | undefined {
+  return callQuestionOrders.get(callStateKey(sessionId, callId))
 }
 
 /* 丢弃某次调用残留的到期时刻 */
-export function clearCallDeadline(callId: string): void {
-  callDeadlines.delete(callId)
+export function clearCallDeadline(sessionId: string, callId: string): void {
+  callDeadlines.delete(callStateKey(sessionId, callId))
 }
 
 /** 该调用是否已选择无限等待 */
-export function isInfiniteWait(callId: string): boolean {
-  return infiniteCalls.has(callId)
+export function isInfiniteWait(sessionId: string, callId: string): boolean {
+  return infiniteCalls.has(callStateKey(sessionId, callId))
 }
 
 /** 清理一个调用的状态 */
-export function clearInfiniteWait(callId: string): void {
-  infiniteCalls.delete(callId)
+export function clearInfiniteWait(sessionId: string, callId: string): void {
+  infiniteCalls.delete(callStateKey(sessionId, callId))
 }
 
 /** 卸载状态通道: 只摘路由与就绪标志, 登记表留给 TTL 与容量上限回收 */
